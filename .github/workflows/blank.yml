@@ -42,18 +42,12 @@ jobs:
           test -d "$ANDROID_NDK" && echo "✅ NDK directorio existe"
           test -f "$ANDROID_NDK/build/cmake/android.toolchain.cmake" && echo "✅ toolchain encontrado"
 
-      # ✅ FIX: Parchear pocketfft para evitar aligned_alloc en API < 28
-      - name: Patch pocketfft for Android < 28
-        run: |
-          sed -i -e "s/#if __cplusplus >= 201703L/#if 0/" third_party/pocketfft/pocketfft_hdronly.h
-          echo "✅ pocketfft parcheado para usar la ruta portable"
-
       - name: Build LibTorch v2.3.0 (Full API, Entrenamiento)
         working-directory: ./scripts
         run: |
           ./build_android.sh \
             -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_PLATFORM=android-28 \
             -DSELECTED_OP_LIST= \
             -DBUILD_LITE_INTERPRETER=OFF \
             -DBUILD_CAFFE2_MOBILE=OFF \
@@ -74,6 +68,9 @@ jobs:
           test -f build_android/arm64-v8a/install/include/torch/nn.h \
             && echo "✅ torch/nn.h presente" \
             || echo "❌ torch/nn.h AUSENTE"
+          test -f build_android/arm64-v8a/install/include/torch/optim/adam.h \
+            && echo "✅ torch/optim/adam.h presente" \
+            || echo "❌ torch/optim/adam.h AUSENTE"
           test -f build_android/arm64-v8a/install/share/cmake/Torch/TorchConfig.cmake \
             && echo "✅ TorchConfig.cmake presente" \
             || echo "❌ TorchConfig.cmake AUSENTE"
