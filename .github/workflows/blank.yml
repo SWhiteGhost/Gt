@@ -1,0 +1,51 @@
+name: Build LibTorch Android (Full)
+
+on:
+  workflow_dispatch: # Permite ejecutarlo manualmente desde la pestaña "Actions"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # La compilación completa es muy lenta, se asigna el máximo (6 horas)
+
+    steps:
+      - name: Checkout PyTorch
+        uses: actions/checkout@v4
+        with:
+          repository: pytorch/pytorch
+          ref: v2.1.2 # Elige la versión que necesites (debe coincidir con la de tu modelo)
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build ninja-build
+          pip install pyyaml typing_extensions
+
+      - name: Set up Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: 'r25b' # Versiones recomendadas: r21e ~ r25b
+
+      - name: Build LibTorch (Full API)
+        run: |
+          cd scripts
+          ./build_android.sh \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DSELECTED_OP_LIST= \
+            -DBUILD_LITE_INTERPRETER=OFF \
+            -DBUILD_CAFFE2_MOBILE=OFF
+        env:
+          ANDROID_NDK: ${{ env.ANDROID_NDK_HOME }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: libtorch-android-full
+          path: build_android/arm64-v8a/install/
