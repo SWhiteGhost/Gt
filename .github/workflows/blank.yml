@@ -1,19 +1,19 @@
 name: Build LibTorch Android (Full)
 
 on:
-  workflow_dispatch: # Permite ejecutarlo manualmente desde la pestaña "Actions"
+  workflow_dispatch: # Ejecución manual desde la pestaña "Actions"
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360 # La compilación completa es muy lenta, se asigna el máximo (6 horas)
+    timeout-minutes: 360 # Máximo permitido por GitHub Actions (6 horas)
 
     steps:
       - name: Checkout PyTorch
         uses: actions/checkout@v4
         with:
           repository: pytorch/pytorch
-          ref: v2.1.2 # Elige la versión que necesites (debe coincidir con la de tu modelo)
+          ref: v2.1.2 # Ajusta a la versión que necesites
           submodules: recursive
 
       - name: Set up Python
@@ -21,31 +21,72 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build ninja-build
+          sudo apt-get install -y cmake ninja-build
           pip install pyyaml typing_extensions
 
-      - name: Set up Android NDK
-        uses: android-actions/setup-android@v3
-        with:
-          ndk-version: 'r25b' # Versiones recomendadas: r21e ~ r25b
+      # ✅ FIX: v4 sin "ndk-version" (no es input válido).
+      # Solo prepara el SDK sin intentar instalar el paquete "tools" obsoleto.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
 
-      - name: Build LibTorch (Full API)
+      # ✅ FIX: instalamos el NDK manualmente con sdkmanager (r25b = 25.2.9519653)
+      - name: Install Android NDK r25b
         run: |
-          cd scripts
+          yes | sdkmanager --licenses || true
+          sdkmanager "ndk;25.2.9519653"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/25.2.9519653" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/25.2.9519653" >> $GITHUB_ENV
+          echo "NDK instalado en: $ANDROID_HOME/ndk/25.2.9519653"
+          ls "$ANDROID_HOME/ndk/25.2.9519653"
+
+      - name: Verify NDK & toolchain
+        run: |
+          echo "ANDROID_NDK = $ANDROID_NDK"
+          echo "ANDROID_NDK_ROOT = $ANDROID_NDK_ROOT"
+          test -d "$ANDROID_NDK" && echo "✅ NDK directorio existe"
+          test -f "$ANDROID_NDK/build/cmake/android.toolchain.cmake" && echo "✅ toolchain encontrado"
+
+      - name: Build LibTorch (Full API, no recortada)
+        working-directory: ./scripts
+        run: |
           ./build_android.sh \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
             -DSELECTED_OP_LIST= \
             -DBUILD_LITE_INTERPRETER=OFF \
-            -DBUILD_CAFFE2_MOBILE=OFF
+            -DBUILD_CAFFE2_MOBILE=OFF \
+            -DBUILD_TESTING=OFF \
+            -DUSE_KINETO=OFF
         env:
-          ANDROID_NDK: ${{ env.ANDROID_NDK_HOME }}
+          ANDROID_NDK: ${{ env.ANDROID_NDK }}
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
+
+      - name: Verify build output
+        run: |
+          echo "=== Contenido de install/ ==="
+          ls -la build_android/arm64-v8a/install/ || true
+          echo "=== Librerías ==="
+          ls -la build_android/arm64-v8a/install/lib/ || true
+          echo "=== Tamaño de libtorch_cpu.so ==="
+          du -h build_android/arm64-v8a/install/lib/libtorch_cpu.so || true
+          echo "=== Headers críticos ==="
+          test -f build_android/arm64-v8a/install/include/torch/nn.h \
+            && echo "✅ torch/nn.h presente (API de entrenamiento)" \
+            || echo "❌ torch/nn.h AUSENTE"
+          test -f build_android/arm64-v8a/install/include/torch/optim/adam.h \
+            && echo "✅ torch/optim/adam.h presente" \
+            || echo "❌ torch/optim/adam.h AUSENTE"
+          test -f build_android/arm64-v8a/install/share/cmake/Torch/TorchConfig.cmake \
+            && echo "✅ TorchConfig.cmake presente" \
+            || echo "❌ TorchConfig.cmake AUSENTE"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: libtorch-android-full
           path: build_android/arm64-v8a/install/
+          if-no-files-found: error
+          retention-days: 14
