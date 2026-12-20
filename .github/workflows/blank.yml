@@ -1,4 +1,4 @@
-name: Build LibTorch Android v2.3.0 (Full, Entrenamiento)
+name: Build LibTorch Android v2.7.1 (Full, Entrenamiento)
 
 on:
   workflow_dispatch:
@@ -9,11 +9,11 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Checkout PyTorch v2.3.0
+      - name: Checkout PyTorch v2.7.1
         uses: actions/checkout@v4
         with:
           repository: pytorch/pytorch
-          ref: v2.3.0
+          ref: v2.7.1 # ✅ Versión actualizada
           submodules: recursive
 
       - name: Set up Python
@@ -30,19 +30,21 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android NDK r25b
+      # ✅ Mantenemos NDK r23c (Clang 12/13), que evita el crash de LICM
+      - name: Install Android NDK r23c
         run: |
           yes | sdkmanager --licenses || true
-          sdkmanager "ndk;25.2.9519653"
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/25.2.9519653" >> $GITHUB_ENV
-          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/25.2.9519653" >> $GITHUB_ENV
+          sdkmanager "ndk;23.2.8568313"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/23.2.8568313" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/23.2.8568313" >> $GITHUB_ENV
 
       - name: Verify NDK & toolchain
         run: |
           test -d "$ANDROID_NDK" && echo "✅ NDK directorio existe"
           test -f "$ANDROID_NDK/build/cmake/android.toolchain.cmake" && echo "✅ toolchain encontrado"
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --version
 
-      - name: Build LibTorch v2.3.0 (Full API, Entrenamiento)
+      - name: Build LibTorch v2.7.1 (Full API, Entrenamiento)
         working-directory: ./scripts
         run: |
           ./build_android.sh \
@@ -78,7 +80,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: libtorch-android-full-v2.3.0
+          name: libtorch-android-full-v2.7.1
           path: build_android/arm64-v8a/install/
           if-no-files-found: error
           retention-days: 14
