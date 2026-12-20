@@ -13,7 +13,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: pytorch/pytorch
-          ref: v2.7.1 # ✅ Versión actualizada
+          ref: v2.7.1
           submodules: recursive
 
       - name: Set up Python
@@ -30,7 +30,6 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      # ✅ Mantenemos NDK r23c (Clang 12/13), que evita el crash de LICM
       - name: Install Android NDK r23c
         run: |
           yes | sdkmanager --licenses || true
@@ -63,17 +62,23 @@ jobs:
           ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
           CMAKE_POLICY_VERSION_MINIMUM: 3.5
 
+      # ✅ RUTA CORREGIDA: build_android/install/ (sin el ABI en el medio)
       - name: Verify build output
         run: |
-          ls -la build_android/arm64-v8a/install/lib/ || true
-          du -h build_android/arm64-v8a/install/lib/libtorch_cpu.so || true
-          test -f build_android/arm64-v8a/install/include/torch/nn.h \
+          echo "=== Contenido de build_android/install/ ==="
+          ls -la build_android/install/ || true
+          echo "=== Librerías ==="
+          ls -la build_android/install/lib/ || true
+          echo "=== Tamaño de libtorch_cpu.so ==="
+          du -h build_android/install/lib/libtorch_cpu.so || true
+          echo "=== Headers críticos ==="
+          test -f build_android/install/include/torch/nn.h \
             && echo "✅ torch/nn.h presente" \
             || echo "❌ torch/nn.h AUSENTE"
-          test -f build_android/arm64-v8a/install/include/torch/optim/adam.h \
+          test -f build_android/install/include/torch/optim/adam.h \
             && echo "✅ torch/optim/adam.h presente" \
             || echo "❌ torch/optim/adam.h AUSENTE"
-          test -f build_android/arm64-v8a/install/share/cmake/Torch/TorchConfig.cmake \
+          test -f build_android/install/share/cmake/Torch/TorchConfig.cmake \
             && echo "✅ TorchConfig.cmake presente" \
             || echo "❌ TorchConfig.cmake AUSENTE"
 
@@ -81,6 +86,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: libtorch-android-full-v2.7.1
-          path: build_android/arm64-v8a/install/
+          path: build_android/install/   # ✅ RUTA CORREGIDA
           if-no-files-found: error
           retention-days: 14
