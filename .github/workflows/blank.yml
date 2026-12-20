@@ -1,19 +1,19 @@
-name: Build LibTorch Android (Full)
+name: Build LibTorch Android v2.3.0 (Full, Entrenamiento)
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: # Ejecución manual desde la pestaña "Actions"
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 360 # Límite de 6 horas. v2.3.0 es más pesado de compilar.
 
     steps:
-      - name: Checkout PyTorch
+      - name: Checkout PyTorch v2.3.0
         uses: actions/checkout@v4
         with:
           repository: pytorch/pytorch
-          ref: v2.1.2
+          ref: v2.3.0 # ✅ Versión actualizada
           submodules: recursive
 
       - name: Set up Python
@@ -42,7 +42,7 @@ jobs:
           test -d "$ANDROID_NDK" && echo "✅ NDK directorio existe"
           test -f "$ANDROID_NDK/build/cmake/android.toolchain.cmake" && echo "✅ toolchain encontrado"
 
-      - name: Build LibTorch (Full API, no recortada)
+      - name: Build LibTorch v2.3.0 (Full API, Entrenamiento)
         working-directory: ./scripts
         run: |
           ./build_android.sh \
@@ -51,6 +51,9 @@ jobs:
             -DSELECTED_OP_LIST= \
             -DBUILD_LITE_INTERPRETER=OFF \
             -DBUILD_CAFFE2_MOBILE=OFF \
+            -DBUILD_MOBILE_AUTOGRAD=ON \
+            -DNO_API=OFF \
+            -DUSE_VULKAN=OFF \
             -DBUILD_TESTING=OFF \
             -DUSE_KINETO=OFF
         env:
@@ -60,11 +63,17 @@ jobs:
 
       - name: Verify build output
         run: |
+          echo "=== Librerías ==="
           ls -la build_android/arm64-v8a/install/lib/ || true
+          echo "=== Tamaño de libtorch_cpu.so ==="
           du -h build_android/arm64-v8a/install/lib/libtorch_cpu.so || true
+          echo "=== Headers críticos ==="
           test -f build_android/arm64-v8a/install/include/torch/nn.h \
             && echo "✅ torch/nn.h presente" \
             || echo "❌ torch/nn.h AUSENTE"
+          test -f build_android/arm64-v8a/install/include/torch/optim/adam.h \
+            && echo "✅ torch/optim/adam.h presente" \
+            || echo "❌ torch/optim/adam.h AUSENTE"
           test -f build_android/arm64-v8a/install/share/cmake/Torch/TorchConfig.cmake \
             && echo "✅ TorchConfig.cmake presente" \
             || echo "❌ TorchConfig.cmake AUSENTE"
@@ -72,7 +81,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: libtorch-android-full
+          name: libtorch-android-full-v2.3.0
           path: build_android/arm64-v8a/install/
           if-no-files-found: error
           retention-days: 14
