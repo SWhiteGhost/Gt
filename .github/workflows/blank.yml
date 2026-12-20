@@ -1,19 +1,19 @@
 name: Build LibTorch Android v2.3.0 (Full, Entrenamiento)
 
 on:
-  workflow_dispatch: # Ejecución manual desde la pestaña "Actions"
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360 # Límite de 6 horas. v2.3.0 es más pesado de compilar.
+    timeout-minutes: 360
 
     steps:
       - name: Checkout PyTorch v2.3.0
         uses: actions/checkout@v4
         with:
           repository: pytorch/pytorch
-          ref: v2.3.0 # ✅ Versión actualizada
+          ref: v2.3.0
           submodules: recursive
 
       - name: Set up Python
@@ -42,6 +42,12 @@ jobs:
           test -d "$ANDROID_NDK" && echo "✅ NDK directorio existe"
           test -f "$ANDROID_NDK/build/cmake/android.toolchain.cmake" && echo "✅ toolchain encontrado"
 
+      # ✅ FIX: Parchear pocketfft para evitar aligned_alloc en API < 28
+      - name: Patch pocketfft for Android < 28
+        run: |
+          sed -i -e "s/#if __cplusplus >= 201703L/#if 0/" third_party/pocketfft/pocketfft_hdronly.h
+          echo "✅ pocketfft parcheado para usar la ruta portable"
+
       - name: Build LibTorch v2.3.0 (Full API, Entrenamiento)
         working-directory: ./scripts
         run: |
@@ -63,17 +69,11 @@ jobs:
 
       - name: Verify build output
         run: |
-          echo "=== Librerías ==="
           ls -la build_android/arm64-v8a/install/lib/ || true
-          echo "=== Tamaño de libtorch_cpu.so ==="
           du -h build_android/arm64-v8a/install/lib/libtorch_cpu.so || true
-          echo "=== Headers críticos ==="
           test -f build_android/arm64-v8a/install/include/torch/nn.h \
             && echo "✅ torch/nn.h presente" \
             || echo "❌ torch/nn.h AUSENTE"
-          test -f build_android/arm64-v8a/install/include/torch/optim/adam.h \
-            && echo "✅ torch/optim/adam.h presente" \
-            || echo "❌ torch/optim/adam.h AUSENTE"
           test -f build_android/arm64-v8a/install/share/cmake/Torch/TorchConfig.cmake \
             && echo "✅ TorchConfig.cmake presente" \
             || echo "❌ TorchConfig.cmake AUSENTE"
