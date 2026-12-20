@@ -1,4 +1,4 @@
-name: Build LibTorch Android v2.7.1 (Full, Entrenamiento)
+name: Build LibTorch Android v2.7.1 (Shared, Full Training API)
 
 on:
   workflow_dispatch:
@@ -43,7 +43,7 @@ jobs:
           test -f "$ANDROID_NDK/build/cmake/android.toolchain.cmake" && echo "✅ toolchain encontrado"
           "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --version
 
-      - name: Build LibTorch v2.7.1 (Full API, Entrenamiento)
+      - name: Build LibTorch v2.7.1 (Shared, Full Training API)
         working-directory: ./scripts
         run: |
           ./build_android.sh \
@@ -54,6 +54,7 @@ jobs:
             -DBUILD_CAFFE2_MOBILE=OFF \
             -DBUILD_MOBILE_AUTOGRAD=ON \
             -DNO_API=OFF \
+            -DBUILD_SHARED_LIBS=ON \
             -DUSE_VULKAN=OFF \
             -DBUILD_TESTING=OFF \
             -DUSE_KINETO=OFF
@@ -62,30 +63,51 @@ jobs:
           ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
           CMAKE_POLICY_VERSION_MINIMUM: 3.5
 
-      # ✅ RUTA CORREGIDA: build_android/install/ (sin el ABI en el medio)
+      # Asegura headers de la API de C++ y libc++_shared.so (necesaria en Termux)
+      - name: Ensure training headers & libc++_shared.so
+        run: |
+          INSTALL_DIR="build_android/install"
+          INSTALL_INC="$INSTALL_DIR/include"
+          INSTALL_LIB="$INSTALL_DIR/lib"
+
+          # 1) Headers de la API de C++ (torch/nn.h, torch/optim/adam.h, ...)
+          if [ ! -f "$INSTALL_INC/torch/nn.h" ]; then
+            echo "⚠️ torch/nn.h ausente; copiando desde el árbol de fuentes..."
+            mkdir -p "$INSTALL_INC/torch"
+            cp -r torch/csrc/api/include/torch/* "$INSTALL_INC/torch/" || true
+          fi
+
+          # 2) libc++_shared.so desde el NDK (para Termux)
+          if [ ! -f "$INSTALL_LIB/libc++_shared.so" ]; then
+            echo "⚠️ libc++_shared.so ausente; copiando desde el NDK..."
+            cp "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+               "$INSTALL_LIB/libc++_shared.so" || true
+          fi
+
+          echo "=== Estado post-copia ==="
+          ls -la "$INSTALL_LIB/libc++_shared.so" 2>/dev/null || echo "(no libc++_shared.so)"
+          ls -la "$INSTALL_INC/torch/nn.h" 2>/dev/null || echo "(no nn.h)"
+
       - name: Verify build output
         run: |
-          echo "=== Contenido de build_android/install/ ==="
-          ls -la build_android/install/ || true
-          echo "=== Librerías ==="
-          ls -la build_android/install/lib/ || true
+          echo "=== Librerías (.so) ==="
+          ls -la build_android/install/lib/*.so 2>/dev/null || echo "(sin .so)"
           echo "=== Tamaño de libtorch_cpu.so ==="
-          du -h build_android/install/lib/libtorch_cpu.so || true
+          du -h build_android/install/lib/libtorch_cpu.so 2>/dev/null || echo "❌ libtorch_cpu.so AUSENTE"
           echo "=== Headers críticos ==="
           test -f build_android/install/include/torch/nn.h \
-            && echo "✅ torch/nn.h presente" \
-            || echo "❌ torch/nn.h AUSENTE"
+            && echo "✅ torch/nn.h" || echo "❌ torch/nn.h AUSENTE"
           test -f build_android/install/include/torch/optim/adam.h \
-            && echo "✅ torch/optim/adam.h presente" \
-            || echo "❌ torch/optim/adam.h AUSENTE"
+            && echo "✅ torch/optim/adam.h" || echo "❌ torch/optim/adam.h AUSENTE"
           test -f build_android/install/share/cmake/Torch/TorchConfig.cmake \
-            && echo "✅ TorchConfig.cmake presente" \
-            || echo "❌ TorchConfig.cmake AUSENTE"
+            && echo "✅ TorchConfig.cmake" || echo "❌ TorchConfig.cmake AUSENTE"
+          test -f build_android/install/lib/libc++_shared.so \
+            && echo "✅ libc++_shared.so" || echo "❌ libc++_shared.so AUSENTE"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: libtorch-android-full-v2.7.1
-          path: build_android/install/   # ✅ RUTA CORREGIDA
+          name: libtorch-android-v2.7.1-shared-full
+          path: build_android/install/
           if-no-files-found: error
           retention-days: 14
