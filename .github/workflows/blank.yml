@@ -37,8 +37,19 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # ubuntu-latest ya trae el Android SDK preinstalado, no hace falta setup-android
+      - name: Configure preinstalled Android SDK
+        run: |
+          set -e
+          SDK=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          CMDLINE=$(ls -d $SDK/cmdline-tools/*/bin | grep -v latest | sort -V | tail -1 || true)
+          [ -z "$CMDLINE" ] && CMDLINE=$SDK/cmdline-tools/latest/bin
+          echo "$CMDLINE" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          ls "$SDK" "$CMDLINE"
+          yes | "$CMDLINE/sdkmanager" --licenses > /dev/null || true
 
       - name: Patch minSdk to ${{ inputs.min_api }}
         env:
