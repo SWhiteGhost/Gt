@@ -1,87 +1,80 @@
-name: Build LibTorch Android v2.7.1 (Full C++ API, Patched)
+name: Build Tailscale Android (API 24 / Android 7)
 
 on:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag, branch or commit of tailscale/tailscale-android (ej. main o v1.xx.x)"
+        required: true
+        default: "main"
+      min_api:
+        description: "API minima de Android (24 = Android 7.0, 25 = Android 7.1)"
+        required: true
+        default: "24"
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout PyTorch v2.7.1
+      - name: Checkout tailscale-android
         uses: actions/checkout@v4
         with:
-          repository: pytorch/pytorch
-          ref: v2.7.1
+          repository: tailscale/tailscale-android
+          ref: ${{ inputs.ref }}
           submodules: recursive
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
-          python-version: '3.10'
+          distribution: temurin
+          java-version: "17"
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build
-          pip install pyyaml typing_extensions
+      - name: Setup Go (version from go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Install Android NDK r23c
-        run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "ndk;23.2.8568313"
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/23.2.8568313" >> $GITHUB_ENV
-          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/23.2.8568313" >> $GITHUB_ENV
-
-      # ✅ PARCHE 1: Evitar que NO_API se fuerce a ON en builds móviles
-      - name: Patch NO_API and BUILD_MOBILE_AUTOGRAD in CMake files
-        run: |
-          # Forzar NO_API=OFF en Dependencies.cmake
-          sed -i 's/set(NO_API ON)/set(NO_API OFF)/g' cmake/Dependencies.cmake
-          # Asegurar que BUILD_MOBILE_AUTOGRAD no se sobrescriba a OFF
-          sed -i 's/set(BUILD_MOBILE_AUTOGRAD OFF)/set(BUILD_MOBILE_AUTOGRAD ON)/g' CMakeLists.txt
-          sed -i 's/option(BUILD_MOBILE_AUTOGRAD "Build with mobile autograd" OFF)/option(BUILD_MOBILE_AUTOGRAD "Build with mobile autograd" ON)/' CMakeLists.txt
-          # Desactivar static dispatch (recomendado en el issue #42665)
-          sed -i 's/set(USE_STATIC_DISPATCH ON)/set(USE_STATIC_DISPATCH OFF)/g' CMakeLists.txt
-          echo "✅ CMake files parcheados"
-
-      - name: Build LibTorch v2.7.1 (Full C++ API)
-        working-directory: ./scripts
-        run: |
-          ./build_android.sh \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-28 \
-            -DSELECTED_OP_LIST= \
-            -DBUILD_LITE_INTERPRETER=OFF \
-            -DBUILD_CAFFE2_MOBILE=OFF \
-            -DBUILD_MOBILE_AUTOGRAD=ON \
-            -DNO_API=OFF \
-            -DBUILD_SHARED_LIBS=ON \
-            -DUSE_VULKAN=OFF \
-            -DBUILD_TESTING=OFF \
-            -DUSE_KINETO=OFF
+      - name: Patch minSdk to ${{ inputs.min_api }}
         env:
-          ANDROID_NDK: ${{ env.ANDROID_NDK }}
-          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
-          CMAKE_POLICY_VERSION_MINIMUM: 3.5
-
-      # El resto de steps (verificación, copia de headers, upload) igual que antes
-      - name: Ensure training headers & libc++_shared.so
+          MIN_API: ${{ inputs.min_api }}
         run: |
-          # ... (mismo código que ya tenías)
-          true
+          set -e
+          echo "== Antes =="
+          grep -rnE "minSdk|minSdkVersion|androidapi" android/build.gradle android/*/build.gradle Makefile 2>/dev/null || true
 
-      - name: Verify build output
+          # Gradle (formatos: minSdkVersion 26 / minSdk 26 / minSdk = 26)
+          for f in android/build.gradle android/*/build.gradle; do
+            [ -f "$f" ] || continue
+            sed -i -E "s/(minSdk(Version)?[[:space:]]*=?[[:space:]]*)[0-9]+/\1${MIN_API}/" "$f"
+          done
+
+          # gomobile bind (libtailscale) usa -androidapi
+          sed -i -E "s/(-androidapi[ =])[0-9]+/\1${MIN_API}/g" Makefile
+
+          echo "== Despues =="
+          grep -rnE "minSdk|minSdkVersion|androidapi" android/build.gradle android/*/build.gradle Makefile 2>/dev/null || true
+
+      - name: Install Android SDK components (make androidsdk)
+        run: make androidsdk
+
+      - name: Build debug APK
+        run: make tailscale-debug
+
+      - name: Show APK info
         run: |
-          # ... (mismo código que ya tenías)
-          true
+          ls -lh tailscale-debug.apk
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort | tail -1)
+          "$AAPT" dump badging tailscale-debug.apk | grep -E "package:|sdkVersion|targetSdkVersion" || true
 
-      - name: Upload artifacts
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: libtorch-android-v2.7.1-full-cpp-api
-          path: build_android/install/
+          name: tailscale-android7-apk
+          path: tailscale-debug.apk
+          if-no-files-found: error
