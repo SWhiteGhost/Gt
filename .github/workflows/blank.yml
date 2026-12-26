@@ -1,260 +1,55 @@
-name: NDK r2 (1.6_r1) para host arm64
+name: NDK r3 para host arm64
 
-on:
-  workflow_dispatch:
-    inputs:
-      ndk_url:
-        description: "URL propia del zip NDK 1.6_r1 linux-x86 (opcional)"
-        required: false
-        default: ""
-
-env:
-  NDK_URL_INPUT: ${{ inputs.ndk_url }}
-  NDK_DIR: android-ndk-1.6_r1
+on: workflow_dispatch
 
 jobs:
-  # 1) Descargar el NDK oficial y guardar la salida de los compiladores x86
-  referencia:
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Dependencias 32 bits
-        run: |
-          sudo dpkg --add-architecture i386
-          sudo apt-get update
-          sudo apt-get install -y libc6:i386 libstdc++6:i386 zlib1g:i386 libncurses5:i386 libexpat1:i386 unzip
-
-      - name: Descargar NDK oficial
-        run: |
-          set -euo pipefail
-          file=android-ndk-1.6_r1-linux-x86.zip
-          bajado=0
-          for u in "$NDK_URL_INPUT" \
-                   "https://dl.google.com/android/ndk/$file" \
-                   "https://web.archive.org/web/2011id_/http://dl.google.com/android/ndk/$file"; do
-            [ -n "$u" ] || continue
-            echo "Probando $u"
-            if curl -fL --retry 3 -o ndk.zip "$u" && unzip -tq ndk.zip; then bajado=1; break; fi
-          done
-          if [ "$bajado" != 1 ]; then
-            echo "::error::No se pudo descargar el NDK; pasa una URL en el campo ndk_url"; exit 1
-          fi
-          sha256sum ndk.zip | tee ndk.sha256
-
-      - name: Generar referencia
-        run: |
-          set -euo pipefail
-          unzip -q ndk.zip
-          base="$PWD/$NDK_DIR/build/prebuilt/linux-x86"
-          cat > t.c <<'EOF'
-          typedef struct { char c; long long x; float f; } S;
-          char sc(int v) { return (char)v < 0; }
-          long long mul(long long a, long long b) { return a * b + (a >> 7); }
-          double fp(double a, float b) { return a / b + 1.5; }
-          int sw(int x) { switch (x) { case 1: return 7; case 2: return 9;
-            case 3: return 11; case 4: return 2; case 5: return 40; default: return x / 10; } }
-          unsigned sz(void) { return sizeof(S); }
-          void cp(S *d, const S *s, int n) { while (n--) *d++ = *s++; }
-          EOF
-          # Usar solo los compiladores que realmente trae el zip
-          TOOLCHAINS=$(cd "$base" && ls -d arm-eabi-* | xargs)
-          echo "Compiladores incluidos: $TOOLCHAINS"
-          for tc in $TOOLCHAINS; do
-            bin="$base/$tc/bin"
-            mkdir -p "ref/$tc"
-            cp t.c "ref/$tc/"
-            (
-              cd "ref/$tc"
-              "$bin/arm-eabi-gcc" -v 2> gcc-v.txt || { cat gcc-v.txt; exit 1; }
-              "$bin/arm-eabi-gcc" -dumpspecs > specs.txt
-              "$bin/arm-eabi-as" --version > as-version.txt
-              if [ -x "$bin/arm-eabi-gdb" ]; then "$bin/arm-eabi-gdb" --version > gdb-version.txt; fi
-              for o in O0 O2 Os; do
-                for m in marm mthumb; do
-                  "$bin/arm-eabi-gcc" -S -$o -$m -march=armv5te -msoft-float t.c -o t-$o-$m.s
-                done
-              done
-              head -n1 as-version.txt; cat gcc-v.txt
-            )
-          done
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: entrada
-          path: |
-            ndk.zip
-            ndk.sha256
-            ref/
-
-  # 2) Compilar para arm64 y ensamblar el NDK
-  compilar:
-    needs: referencia
-    runs-on: ubuntu-22.04-arm
-    timeout-minutes: 300
+  build:
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex texinfo autotools-dev libncurses-dev libgmp-dev libmpfr-dev libexpat1-dev unzip file
+          sudo apt-get install -y build-essential autotools-dev bison flex libgmp-dev libmpfr-dev unzip zip
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: entrada
-
-      - name: Extraer y apartar las herramientas x86
+      - name: Descargar fuentes
         run: |
-          set -euo pipefail
-          unzip -q ndk.zip
-          mkdir oficial
-          TOOLCHAINS=$(cd "$NDK_DIR/build/prebuilt/linux-x86" && ls -d arm-eabi-* | xargs)
-          echo "TOOLCHAINS=$TOOLCHAINS" >> "$GITHUB_ENV"
-          for tc in $TOOLCHAINS; do mv "$NDK_DIR/build/prebuilt/linux-x86/$tc" oficial/; done
-
-      - name: Compilar los dos toolchains
-        run: |
-          set -euo pipefail
-          export CC="gcc -std=gnu89 -fcommon -fsigned-char -U_FORTIFY_SOURCE -w"
-          export CFLAGS="-O2" LDFLAGS="-static" MAKEINFO=true
-          host="--build=aarch64-linux-gnu --host=aarch64-linux-gnu --target=arm-eabi"
-
-          # fuente <repo> <carpeta>: baja el primer ref que contenga la carpeta
-          fuente() {
-            [ -d "$GITHUB_WORKSPACE/src/$2" ] && return 0
-            local url="https://android.googlesource.com/toolchain/$1" tmp ref
-            tmp=$(mktemp -d)
-            git init -q "$tmp"
-            for ref in android-1.6_r1 android-1.6_r1.1 donut-release donut eclair master; do
-              git -C "$tmp" fetch -q --depth 1 "$url" "$ref" 2>/dev/null || continue
-              git -C "$tmp" checkout -qf FETCH_HEAD
-              if [ -d "$tmp/$2" ]; then
-                echo "$1 $2 $ref $(git -C "$tmp" rev-parse HEAD)" | tee -a "$GITHUB_WORKSPACE/fuentes.txt"
-                mkdir -p "$GITHUB_WORKSPACE/src"
-                cp -a "$tmp/$2" "$GITHUB_WORKSPACE/src/$2"
-                # Las fuentes antiguas no conocen aarch64
-                find "$GITHUB_WORKSPACE/src/$2" -name config.guess -exec cp /usr/share/misc/config.guess {} \;
-                find "$GITHUB_WORKSPACE/src/$2" -name config.sub -exec cp /usr/share/misc/config.sub {} \;
-                return 0
-              fi
-            done
-            echo "::error::No se encontro $2 en toolchain/$1"; return 1
-          }
-
-          for tc in $TOOLCHAINS; do
-            gccv=${tc#arm-eabi-}
-            ref="$GITHUB_WORKSPACE/ref/$tc"
-            PREFIX="$GITHUB_WORKSPACE/$NDK_DIR/build/prebuilt/linux-x86/$tc"
-            bu=$(head -n1 "$ref/as-version.txt" | grep -oE '[0-9]+\.[0-9]+' | tail -n1)
-
-            fuente binutils "binutils-$bu"
-            mkdir -p "obj/$tc/binutils"
-            (
-              cd "obj/$tc/binutils"
-              "$GITHUB_WORKSPACE/src/binutils-$bu/configure" $host --prefix="$PREFIX" \
-                --with-sysroot="$PREFIX/sysroot" \
-                --disable-nls --disable-shared --disable-werror
-              make -j"$(nproc)" MAKEINFO=true
-              make install MAKEINFO=true
-            )
-
-            fuente gcc "gcc-$gccv"
-            mkdir -p "obj/$tc/gcc"
-            (
-              export PATH="$PREFIX/bin:$PATH"
-              cd "obj/$tc/gcc"
-              "$GITHUB_WORKSPACE/src/gcc-$gccv/configure" $host --prefix="$PREFIX" \
-                --with-sysroot="$PREFIX/sysroot" \
-                --enable-languages=c,c++ \
-                --without-headers --with-newlib --without-ppl --without-cloog \
-                --disable-shared --disable-nls --enable-threads \
-                --disable-libssp --disable-libmudflap --disable-libgomp \
-                --disable-libstdc__-v3 --disable-sjlj-exceptions \
-                --with-float=soft --with-fpu=vfp --with-arch=armv5te \
-                --enable-target-optspace --with-abi=aapcs
-              make -j"$(nproc)" all-gcc MAKEINFO=true
-              make install-gcc MAKEINFO=true
-            )
-
-            if [ -f "$ref/gdb-version.txt" ]; then
-              gdbv=$(head -n1 "$ref/gdb-version.txt" | grep -oE '[0-9]+\.[0-9]+' | tail -n1)
-              fuente gdb "gdb-$gdbv"
-              mkdir -p "obj/$tc/gdb"
-              (
-                cd "obj/$tc/gdb"
-                "$GITHUB_WORKSPACE/src/gdb-$gdbv/configure" $host --prefix="$PREFIX" \
-                  --disable-nls --disable-werror --disable-sim
-                make -j"$(nproc)" MAKEINFO=true
-                make install MAKEINFO=true
-              )
-            fi
-
-            # Librerias y cabeceras ARM: las oficiales, sin recompilar
-            rm -rf "$PREFIX/lib/gcc"
-            cp -a "oficial/$tc/lib/gcc" "$PREFIX/lib/gcc"
-            for d in lib include; do
-              if [ -d "oficial/$tc/arm-eabi/$d" ]; then
-                mkdir -p "$PREFIX/arm-eabi/$d"
-                cp -a "oficial/$tc/arm-eabi/$d/." "$PREFIX/arm-eabi/$d/"
-              fi
-            done
+          wget https://dl.google.com/android/ndk/android-ndk-r3-linux-x86.zip
+          wget https://ftp.gnu.org/gnu/binutils/binutils-2.19.1a.tar.bz2
+          wget https://ftp.gnu.org/gnu/gcc/gcc-4.4.0/gcc-core-4.4.0.tar.bz2
+          wget https://ftp.gnu.org/gnu/gcc/gcc-4.4.0/gcc-g++-4.4.0.tar.bz2
+          unzip -q android-ndk-r3-linux-x86.zip
+          for f in *.tar.bz2; do tar xf "$f"; done
+          # Scripts antiguos que no reconocen aarch64
+          for f in config.guess config.sub; do
+            find binutils-2.19.1 gcc-4.4.0 -name $f -exec cp /usr/share/misc/$f {} \;
           done
 
-      - name: Limpiar y adaptar scripts
+      - name: Compilar toolchain
         run: |
-          set -euo pipefail
-          pre="$NDK_DIR/build/prebuilt/linux-x86"
-          find "$pre" -type f -exec sh -c 'file "$1" | grep -q "ELF.*aarch64" && strip "$1" || true' _ {} \;
-          if find "$pre" -type f -exec file {} + | grep -E "ELF.*(Intel|x86-64)"; then
-            echo "::error::Quedan binarios x86"; exit 1
-          fi
-          # host-setup.sh usa sintaxis de bash (==) que dash no entiende
-          sed -i '1s|^#! */bin/sh|#!/bin/bash|' "$NDK_DIR/build/host-setup.sh"
-          head -n1 "$NDK_DIR/build/host-setup.sh" | grep -q bash
-          grep -rl 'uname -m' "$NDK_DIR/build" | xargs -r sed -i 's#uname -m#uname -m | sed s/aarch64/x86/#g'
+          export PREFIX=$PWD/android-ndk-r3/build/prebuilt/linux-x86/arm-eabi-4.4.0
+          export CC="gcc -std=gnu89 -fcommon" LDFLAGS=-static MAKEINFO=true
+          rm -rf "$PREFIX"
 
-      - name: Probar hello-jni con ambos compiladores
-        run: |
-          set -euo pipefail
-          for tc in $TOOLCHAINS; do
-            cp -a "$NDK_DIR" "prueba-$tc"
-            (
-              cd "prueba-$tc"
-              build/host-setup.sh
-              make APP=hello-jni NDK_TOOLCHAIN="$tc" V=1
-              so=$(find apps/hello-jni -name 'libhello-jni.so' | head -n1)
-              test -n "$so"
-              file "$so" | grep ARM
-            )
-          done
+          mkdir b-binutils && cd b-binutils
+          ../binutils-2.19.1/configure --target=arm-eabi --prefix=$PREFIX --disable-nls --disable-werror
+          make -j$(nproc) MAKEINFO=true
+          make install MAKEINFO=true
+          cd ..
 
-      - name: Empaquetar
+          export PATH=$PREFIX/bin:$PATH
+          mkdir b-gcc && cd b-gcc
+          ../gcc-4.4.0/configure --target=arm-eabi --prefix=$PREFIX \
+            --enable-languages=c,c++ --without-headers --with-newlib \
+            --disable-shared --disable-threads --disable-libssp --disable-nls
+          make -j$(nproc) all-gcc all-target-libgcc MAKEINFO=true
+          make install-gcc install-target-libgcc MAKEINFO=true
+
+      - name: Adaptar scripts y empaquetar
         run: |
-          set -euo pipefail
-          cp fuentes.txt ndk.sha256 "$NDK_DIR/"
-          tar -cJf android-ndk-1.6_r1-linux-arm64.tar.xz "$NDK_DIR"
+          grep -rl 'uname -m' android-ndk-r3/build | xargs -r sed -i 's/uname -m/echo x86/g'
+          zip -qry ndk-r3-host-arm64.zip android-ndk-r3
 
       - uses: actions/upload-artifact@v4
         with:
-          name: android-ndk-1.6_r1-linux-arm64
-          path: android-ndk-1.6_r1-linux-arm64.tar.xz
-
-      - name: Comparar con los compiladores oficiales
-        run: |
-          set -euo pipefail
-          fallos=0
-          for tc in $TOOLCHAINS; do
-            GCC="$GITHUB_WORKSPACE/$NDK_DIR/build/prebuilt/linux-x86/$tc/bin/arm-eabi-gcc"
-            mkdir -p "out/$tc"
-            cp "ref/$tc/t.c" "out/$tc/"
-            cd "out/$tc"
-            for o in O0 O2 Os; do
-              for m in marm mthumb; do
-                "$GCC" -S -$o -$m -march=armv5te -msoft-float t.c -o t-$o-$m.s
-                diff -u "$GITHUB_WORKSPACE/ref/$tc/t-$o-$m.s" t-$o-$m.s || fallos=1
-              done
-            done
-            "$GCC" -dumpspecs | diff -u "$GITHUB_WORKSPACE/ref/$tc/specs.txt" - || echo "::warning::Specs distintas en $tc"
-            cd "$GITHUB_WORKSPACE"
-          done
-          if [ "$fallos" != 0 ]; then
-            echo "::error::El codigo generado NO es identico al oficial"; exit 1
-          fi
-          echo "Codigo generado identico en todas las pruebas"
+          name: ndk-r3-host-arm64
+          path: ndk-r3-host-arm64.zip
