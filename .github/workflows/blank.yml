@@ -94,17 +94,28 @@ jobs:
             GOLD=(--enable-plugins)
             [ "$ARCH" = mips ] || GOLD+=(--enable-gold --enable-ld=default)
 
-            ( cd "build-binutils-$NAME"
-              "$ROOT/src-binutils/binutils-2.21/configure" "${COMMON[@]}" "${GOLD[@]}"
-              make -j"$(nproc)" MAKEINFO=true
-              make install MAKEINFO=true )
+            # La salida va a un log; si algo falla se muestran solo las líneas del error
+            LOG="$ROOT/log-$NAME.txt"
+            fallo() {
+              echo "::endgroup::"
+              echo "::error::Falló $1 en $NAME"
+              grep -nE -B6 'error:|error [0-9]|Error [0-9]|[*]{3}|undefined reference' "$LOG" | head -n 80 || true
+              echo "----- final del log -----"
+              tail -n 30 "$LOG"
+              exit 1
+            }
+
+            ( cd "build-binutils-$NAME" &&
+              "$ROOT/src-binutils/binutils-2.21/configure" "${COMMON[@]}" "${GOLD[@]}" &&
+              make -j"$(nproc)" MAKEINFO=true &&
+              make install MAKEINFO=true ) > "$LOG" 2>&1 || fallo binutils
 
             # Solo el compilador: las librerías de Android se toman del NDK original
-            ( cd "build-gcc-$NAME"
-              export PATH="$OUT/bin:$PATH"
-              "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}"
-              make -j"$(nproc)" all-gcc all-lto-plugin MAKEINFO=true
-              make install-gcc install-lto-plugin MAKEINFO=true )
+            ( cd "build-gcc-$NAME" &&
+              export PATH="$OUT/bin:$PATH" &&
+              "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}" &&
+              make -j"$(nproc)" all-gcc all-lto-plugin MAKEINFO=true &&
+              make install-gcc install-lto-plugin MAKEINFO=true ) >> "$LOG" 2>&1 || fallo GCC
             echo "::endgroup::"
 
             # Reemplaza cada binario x86_64 por su equivalente arm64
@@ -140,6 +151,13 @@ jobs:
 
           # Clang 3.1/3.2 no se recompila: se quita para no dejar binarios x86_64
           rm -rf "$NDK"/toolchains/llvm-*
+
+      - name: Guardar logs si falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: log-*.txt
 
       - name: Adaptar la detección del host
         run: |
