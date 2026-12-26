@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y libc6:i386 libstdc++6:i386 zlib1g:i386 libncurses5:i386 unzip
+          sudo apt-get install -y libc6:i386 libstdc++6:i386 zlib1g:i386 libncurses5:i386 libexpat1:i386 unzip
 
       - name: Descargar NDK oficial
         run: |
@@ -92,7 +92,7 @@ jobs:
       - name: Dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex texinfo autotools-dev libncurses-dev libgmp-dev libmpfr-dev unzip file
+          sudo apt-get install -y build-essential bison flex texinfo autotools-dev libncurses-dev libgmp-dev libmpfr-dev libexpat1-dev unzip file
 
       - uses: actions/download-artifact@v4
         with:
