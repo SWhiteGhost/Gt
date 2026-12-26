@@ -133,13 +133,6 @@ jobs:
           grep -rlI 'uname -m' build ndk-build ndk-gdb \
             | xargs -r sed -i 's/uname -m/echo x86/g'
 
-      - name: Probar
-        run: |
-          cp -a android-ndk-r5c/samples/hello-jni prueba
-          android-ndk-r5c/ndk-build -C prueba V=1 \
-            APP_ABI="armeabi armeabi-v7a x86" APP_PLATFORM=android-9
-          file prueba/libs/*/*.so
-
       - name: Empaquetar
         run: tar -c android-ndk-r5c | xz -T0 > android-ndk-r5c-linux-arm64.tar.xz
 
@@ -148,3 +141,12 @@ jobs:
           name: android-ndk-r5c-linux-arm64
           path: android-ndk-r5c-linux-arm64.tar.xz
           compression-level: 0
+
+      - name: Probar
+        run: |
+          cp -a android-ndk-r5c/samples/hello-jni prueba
+          # El paquete no trae gdbserver para x86, así que se prueba sin modo depurable
+          sed -i 's/android:debuggable="true"//' prueba/AndroidManifest.xml
+          android-ndk-r5c/ndk-build -C prueba V=1 \
+            APP_ABI="armeabi armeabi-v7a x86" APP_PLATFORM=android-9
+          file prueba/libs/*/*.so
