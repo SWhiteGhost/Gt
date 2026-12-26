@@ -3,6 +3,10 @@ name: NDK r1 (1.5_r1) para host arm64
 on:
   workflow_dispatch:
     inputs:
+      ndk_url:
+        description: "URL propia del zip NDK 1.5_r1 linux-x86 (opcional)"
+        required: false
+        default: ""
       toolchain_ref:
         description: "Tag, rama o commit de las fuentes (vacio = autodetectar)"
         required: false
@@ -10,6 +14,7 @@ on:
 
 env:
   NDK_URL: https://dl.google.com/android/ndk/android-ndk-1.5_r1-linux-x86.zip
+  NDK_URL_INPUT: ${{ inputs.ndk_url }}
   NDK_DIR: android-ndk-1.5_r1
   TC: build/prebuilt/linux-x86/arm-eabi-4.2.1
 
@@ -27,7 +32,17 @@ jobs:
       - name: Generar referencia
         run: |
           set -euo pipefail
-          curl -fL --retry 3 -o ndk.zip "$NDK_URL"
+          bajado=0
+          for u in "$NDK_URL_INPUT" "$NDK_URL" \
+                   "https://web.archive.org/web/2010id_/http://dl.google.com/android/ndk/android-ndk-1.5_r1-linux-x86.zip"; do
+            [ -n "$u" ] || continue
+            echo "Probando $u"
+            if curl -fL --retry 3 -o ndk.zip "$u" && unzip -tq ndk.zip; then bajado=1; break; fi
+          done
+          if [ "$bajado" != 1 ]; then
+            echo "::error::No se pudo descargar el NDK; pasa una URL en el campo ndk_url"; exit 1
+          fi
+          sha256sum ndk.zip | tee ndk.sha256
           unzip -q ndk.zip
           GCC="$PWD/$NDK_DIR/$TC/bin/arm-eabi-gcc"
           mkdir ref && cd ref
@@ -74,7 +89,16 @@ jobs:
       - name: Descargar NDK oficial
         run: |
           set -euo pipefail
-          curl -fL --retry 3 -o ndk.zip "$NDK_URL"
+          bajado=0
+          for u in "$NDK_URL_INPUT" "$NDK_URL" \
+                   "https://web.archive.org/web/2010id_/http://dl.google.com/android/ndk/android-ndk-1.5_r1-linux-x86.zip"; do
+            [ -n "$u" ] || continue
+            echo "Probando $u"
+            if curl -fL --retry 3 -o ndk.zip "$u" && unzip -tq ndk.zip; then bajado=1; break; fi
+          done
+          if [ "$bajado" != 1 ]; then
+            echo "::error::No se pudo descargar el NDK; pasa una URL en el campo ndk_url"; exit 1
+          fi
           sha256sum ndk.zip | tee ndk.sha256
           unzip -q ndk.zip
           mv "$NDK_DIR/$TC" "$GITHUB_WORKSPACE/oficial"
