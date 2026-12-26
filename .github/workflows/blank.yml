@@ -11,7 +11,6 @@ on:
 env:
   NDK_URL_INPUT: ${{ inputs.ndk_url }}
   NDK_DIR: android-ndk-1.6_r1
-  TOOLCHAINS: "arm-eabi-4.2.1 arm-eabi-4.4.0"
 
 jobs:
   # 1) Descargar el NDK oficial y guardar la salida de los compiladores x86
@@ -56,13 +55,16 @@ jobs:
           unsigned sz(void) { return sizeof(S); }
           void cp(S *d, const S *s, int n) { while (n--) *d++ = *s++; }
           EOF
+          # Usar solo los compiladores que realmente trae el zip
+          TOOLCHAINS=$(cd "$base" && ls -d arm-eabi-* | xargs)
+          echo "Compiladores incluidos: $TOOLCHAINS"
           for tc in $TOOLCHAINS; do
             bin="$base/$tc/bin"
             mkdir -p "ref/$tc"
             cp t.c "ref/$tc/"
             (
               cd "ref/$tc"
-              "$bin/arm-eabi-gcc" -v 2> gcc-v.txt
+              "$bin/arm-eabi-gcc" -v 2> gcc-v.txt || { cat gcc-v.txt; exit 1; }
               "$bin/arm-eabi-gcc" -dumpspecs > specs.txt
               "$bin/arm-eabi-as" --version > as-version.txt
               if [ -x "$bin/arm-eabi-gdb" ]; then "$bin/arm-eabi-gdb" --version > gdb-version.txt; fi
@@ -103,6 +105,8 @@ jobs:
           set -euo pipefail
           unzip -q ndk.zip
           mkdir oficial
+          TOOLCHAINS=$(cd "$NDK_DIR/build/prebuilt/linux-x86" && ls -d arm-eabi-* | xargs)
+          echo "TOOLCHAINS=$TOOLCHAINS" >> "$GITHUB_ENV"
           for tc in $TOOLCHAINS; do mv "$NDK_DIR/build/prebuilt/linux-x86/$tc" oficial/; done
 
       - name: Compilar los dos toolchains
@@ -157,9 +161,9 @@ jobs:
               cd "obj/$tc/gcc"
               "$GITHUB_WORKSPACE/src/gcc-$gccv/configure" $host --prefix="$PREFIX" \
                 --with-sysroot="$PREFIX/sysroot" \
-                --enable-languages=c,c++ --with-gnu-as --with-gnu-ld \
+                --enable-languages=c,c++ \
                 --without-headers --with-newlib --without-ppl --without-cloog \
-                --disable-shared --disable-tls --disable-nls --enable-threads \
+                --disable-shared --disable-nls --enable-threads \
                 --disable-libssp --disable-libmudflap --disable-libgomp \
                 --disable-libstdc__-v3 --disable-sjlj-exceptions \
                 --with-float=soft --with-fpu=vfp --with-arch=armv5te \
