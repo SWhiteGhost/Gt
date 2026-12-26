@@ -1,18 +1,13 @@
-name: Android NDK r3 para Linux arm64
+name: Android NDK r5c para Linux arm64
 
 on:
   workflow_dispatch:
-    inputs:
-      url:
-        description: "URL propia del zip r3 linux-x86 (opcional)"
-        required: false
-        default: ""
 
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
     container: ubuntu:22.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash
@@ -22,40 +17,28 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential git curl ca-certificates unzip xz-utils file \
+            build-essential git curl ca-certificates bzip2 xz-utils file \
             bison flex gawk m4 autotools-dev libgmp-dev libmpfr-dev zlib1g-dev \
             gdb-multiarch
 
-      - name: Descargar NDK r3 (x86)
-        env:
-          URL_PROPIA: ${{ inputs.url }}
+      - name: Descargar NDK r5c (linux-x86)
         run: |
-          ORIG=dl.google.com/android/ndk/android-ndk-r3-linux-x86.zip
-          for u in "$URL_PROPIA" \
-                   "https://web.archive.org/web/2010id_/http://$ORIG" \
-                   "https://web.archive.org/web/2011id_/http://$ORIG"; do
-            [ -n "$u" ] || continue
-            echo "Probando $u"
-            if curl -fL --retry 3 -o ndk.zip "$u" && unzip -tq ndk.zip; then
-              sha256sum ndk.zip
-              unzip -q ndk.zip
-              test -d android-ndk-r3 || { echo "El zip no es el NDK r3"; exit 1; }
-              exit 0
-            fi
-          done
-          echo "::error::No se pudo descargar el r3. Pasa tu propia URL en el campo url."
-          exit 1
+          curl -fL --retry 3 -o ndk.tar.bz2 \
+            https://archive.org/download/android-ndk-r5c/android-ndk-r5c-linux-x86.tar.bz2
+          sha256sum ndk.tar.bz2
+          tar -xjf ndk.tar.bz2
+          test -d android-ndk-r5c
 
-      - name: Fuentes de la toolchain (estado de marzo 2010)
+      - name: Fuentes de la toolchain (estado de mayo 2011)
         run: |
           for repo in gcc binutils; do
             git clone -q --filter=blob:none --no-checkout \
               "https://android.googlesource.com/toolchain/$repo" "src-$repo"
-            commit=$(git -C "src-$repo" rev-list -n1 --before=2010-04-01 HEAD)
+            commit=$(git -C "src-$repo" rev-list -n1 --before=2011-06-01 HEAD)
             echo "$repo: $commit"
             git -C "src-$repo" checkout -q "$commit"
           done
-          # Los config.guess de 2010 no conocen aarch64
+          # Los config.guess antiguos no conocen aarch64
           for f in config.guess config.sub; do
             find src-gcc src-binutils -name "$f" -exec cp "/usr/share/misc/$f" {} \;
           done
@@ -63,22 +46,23 @@ jobs:
       - name: Compilar las herramientas de host para arm64
         run: |
           ROOT="$PWD"
-          NDK="$ROOT/android-ndk-r3"
+          NDK="$ROOT/android-ndk-r5c"
           export CC="gcc -std=gnu89 -fcommon" CXX="g++ -std=gnu++98"
           export CFLAGS="-O2 -w" CXXFLAGS="-O2 -w" MAKEINFO=true
 
-          mapfile -t DRIVERS < <(find "$NDK" -type f -name arm-eabi-gcc)
-          test ${#DRIVERS[@]} -gt 0 || { echo "No hay toolchains en el zip"; exit 1; }
-
-          for driver in "${DRIVERS[@]}"; do
-            TC=$(dirname "$(dirname "$driver")")
-            VER=$(basename "$TC"); VER=${VER#arm-eabi-}
-            OUT="$ROOT/out-$VER"
-            echo "::group::GCC $VER"
+          count=0
+          for TC in "$NDK"/toolchains/*/prebuilt/linux-x86; do
+            NAME=$(basename "$(dirname "$(dirname "$TC")")")   # p. ej. arm-linux-androideabi-4.4.3
+            VER=${NAME##*-}
+            DRIVER=$(find "$TC/bin" -name '*-gcc' -type f | head -n1)
+            TARGET=$(basename "$DRIVER"); TARGET=${TARGET%-gcc}
+            case "$TARGET" in arm*) ARCH=arm ;; *) ARCH=x86 ;; esac
+            OUT="$ROOT/out-$NAME"
+            echo "::group::$NAME ($TARGET)"
             test -d "src-gcc/gcc-$VER" || { echo "Falta src-gcc/gcc-$VER"; exit 1; }
 
             # Reutiliza las opciones con las que Google configuró el binario original
-            ORIG=$(strings "$driver" | grep -m1 -- '--target=arm-eabi' || true)
+            ORIG=$(strings "$DRIVER" | grep -m1 -- "--target=$TARGET" || true)
             echo "Configuración original: $ORIG"
             OPTS=()
             for o in $ORIG; do
@@ -92,18 +76,20 @@ jobs:
                     --disable-libssp --disable-nls)
             fi
 
+            mkdir -p "$OUT/sysroot" "build-binutils-$NAME" "build-gcc-$NAME"
+            cp -a "$NDK/platforms/android-9/arch-$ARCH/usr" "$OUT/sysroot/"
+
             COMMON=(--build=aarch64-unknown-linux-gnu --host=aarch64-unknown-linux-gnu
-                    --target=arm-eabi --prefix="$OUT" --with-sysroot="$OUT/sysroot"
+                    --target="$TARGET" --prefix="$OUT" --with-sysroot="$OUT/sysroot"
                     --disable-nls --disable-werror)
 
-            mkdir -p "build-binutils-$VER" "build-gcc-$VER" "$OUT/sysroot"
-            ( cd "build-binutils-$VER"
+            ( cd "build-binutils-$NAME"
               "$ROOT/src-binutils/binutils-2.19/configure" "${COMMON[@]}"
               make -j"$(nproc)"
               make install )
 
-            # Solo el compilador: las librerías ARM se toman del NDK original
-            ( cd "build-gcc-$VER"
+            # Solo el compilador: las librerías de Android se toman del NDK original
+            ( cd "build-gcc-$NAME"
               export PATH="$OUT/bin:$PATH"
               "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}"
               make -j"$(nproc)" all-gcc
@@ -112,41 +98,53 @@ jobs:
 
             # Reemplaza cada ejecutable x86 por su equivalente arm64
             while IFS= read -r -d '' f; do
-              file -b "$f" | grep -q 'ELF 32-bit.*Intel 80386.*executable' || continue
+              file -b "$f" | grep -q 'ELF 32-bit.*Intel 80386' || continue
               rel=${f#"$TC"/}
               if [ -f "$OUT/$rel" ]; then
                 cp --remove-destination "$OUT/$rel" "$f"
                 strip "$f"
-              elif [[ $rel == bin/arm-eabi-gdb ]]; then
+              elif [[ $rel == bin/*-gdb ]]; then
                 rm "$f"; ln -s /usr/bin/gdb-multiarch "$f"
               else
-                echo "::warning::Sin versión arm64, se elimina: $VER/$rel"
+                echo "::warning::Sin versión arm64, se elimina: $NAME/$rel"
                 rm "$f"
               fi
             done < <(find "$TC" -type f -print0)
+            count=$((count+1))
+          done
+          test "$count" -gt 0
+
+          # make, awk y demás utilidades que trae el NDK
+          for f in "$NDK"/prebuilt/linux-x86/bin/*; do
+            [ -f "$f" ] && file -b "$f" | grep -q 'ELF 32-bit.*Intel 80386' || continue
+            name=$(basename "$f")
+            if command -v "$name" >/dev/null; then
+              cp --remove-destination "$(readlink -f "$(command -v "$name")")" "$f"
+            else
+              echo "::warning::Sin versión arm64, se elimina: $name"
+              rm "$f"
+            fi
           done
 
       - name: Adaptar la detección del host
         run: |
-          # r3 no conoce aarch64; se hace pasar por x86 para usar prebuilt/linux-x86
-          grep -rlE 'uname -m' android-ndk-r3/build \
+          # r5c no conoce aarch64; se hace pasar por x86 para usar prebuilt/linux-x86
+          cd android-ndk-r5c
+          grep -rlI 'uname -m' build ndk-build ndk-gdb \
             | xargs -r sed -i 's/uname -m/echo x86/g'
 
       - name: Probar
         run: |
-          cd android-ndk-r3
-          build/host-setup.sh
-          make APP=hello-jni V=1
-          so=$(find apps/hello-jni -name 'libhello-jni.so' | head -n1)
-          test -n "$so"
-          file "$so"
-          rm -rf out apps/hello-jni/libs
+          cp -a android-ndk-r5c/samples/hello-jni prueba
+          android-ndk-r5c/ndk-build -C prueba V=1 \
+            APP_ABI="armeabi armeabi-v7a x86" APP_PLATFORM=android-9
+          file prueba/libs/*/*.so
 
       - name: Empaquetar
-        run: tar -c android-ndk-r3 | xz -T0 > android-ndk-r3-linux-arm64.tar.xz
+        run: tar -c android-ndk-r5c | xz -T0 > android-ndk-r5c-linux-arm64.tar.xz
 
       - uses: actions/upload-artifact@v4
         with:
-          name: android-ndk-r3-linux-arm64
-          path: android-ndk-r3-linux-arm64.tar.xz
+          name: android-ndk-r5c-linux-arm64
+          path: android-ndk-r5c-linux-arm64.tar.xz
           compression-level: 0
