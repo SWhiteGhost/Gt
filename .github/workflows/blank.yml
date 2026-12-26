@@ -144,9 +144,8 @@ jobs:
 
       - name: Probar
         run: |
+          # r5c solo trae toolchains ARM; x86 llegó en r6
           cp -a android-ndk-r5c/samples/hello-jni prueba
-          # El paquete no trae gdbserver para x86, así que se prueba sin modo depurable
-          sed -i 's/android:debuggable="true"//' prueba/AndroidManifest.xml
           android-ndk-r5c/ndk-build -C prueba V=1 \
-            APP_ABI="armeabi armeabi-v7a x86" APP_PLATFORM=android-9
+            APP_ABI="armeabi armeabi-v7a" APP_PLATFORM=android-9
           file prueba/libs/*/*.so
