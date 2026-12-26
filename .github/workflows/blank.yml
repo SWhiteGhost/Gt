@@ -149,6 +149,7 @@ jobs:
             (
               cd "obj/$tc/binutils"
               "$GITHUB_WORKSPACE/src/binutils-$bu/configure" $host --prefix="$PREFIX" \
+                --with-sysroot="$PREFIX/sysroot" \
                 --disable-nls --disable-shared --disable-werror
               make -j"$(nproc)" MAKEINFO=true
               make install MAKEINFO=true
