@@ -204,6 +204,9 @@ jobs:
           if find "$pre" -type f -exec file {} + | grep -E "ELF.*(Intel|x86-64)"; then
             echo "::error::Quedan binarios x86"; exit 1
           fi
+          # host-setup.sh usa sintaxis de bash (==) que dash no entiende
+          sed -i '1s|^#! */bin/sh|#!/bin/bash|' "$NDK_DIR/build/host-setup.sh"
+          head -n1 "$NDK_DIR/build/host-setup.sh" | grep -q bash
           grep -rl 'uname -m' "$NDK_DIR/build" | xargs -r sed -i 's#uname -m#uname -m | sed s/aarch64/x86/#g'
 
       - name: Probar hello-jni con ambos compiladores
