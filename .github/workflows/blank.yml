@@ -1,56 +1,134 @@
-name: NDK r3 para host arm64
+name: Android NDK r3 para Linux arm64
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
+    container: ubuntu:22.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+
     steps:
       - name: Dependencias
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential autotools-dev bison flex libgmp-dev libmpfr-dev unzip zip
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential git curl ca-certificates unzip xz-utils file \
+            bison flex gawk m4 autotools-dev libgmp-dev libmpfr-dev zlib1g-dev \
+            gdb-multiarch
 
-      - name: Descargar fuentes
+      - name: Descargar NDK r3 oficial (x86)
         run: |
-          wget -O android-ndk-r3-linux-x86.zip "https://web.archive.org/web/2012id_/http://dl.google.com/android/ndk/android-ndk-r3-linux-x86.zip"
-          unzip -tq android-ndk-r3-linux-x86.zip
-          wget https://ftp.gnu.org/gnu/binutils/binutils-2.19.1a.tar.bz2
-          wget https://ftp.gnu.org/gnu/gcc/gcc-4.4.0/gcc-core-4.4.0.tar.bz2
-          wget https://ftp.gnu.org/gnu/gcc/gcc-4.4.0/gcc-g++-4.4.0.tar.bz2
-          unzip -q android-ndk-r3-linux-x86.zip
-          for f in *.tar.bz2; do tar xf "$f"; done
-          # Scripts antiguos que no reconocen aarch64
+          curl -fL --retry 3 -o ndk.zip \
+            https://dl.google.com/android/ndk/android-ndk-r3-linux-x86.zip
+          sha256sum ndk.zip
+          unzip -q ndk.zip
+
+      - name: Fuentes de la toolchain (estado de marzo 2010)
+        run: |
+          for repo in gcc binutils; do
+            git clone -q --filter=blob:none --no-checkout \
+              "https://android.googlesource.com/toolchain/$repo" "src-$repo"
+            commit=$(git -C "src-$repo" rev-list -n1 --before=2010-04-01 HEAD)
+            echo "$repo: $commit"
+            git -C "src-$repo" checkout -q "$commit"
+          done
+          # Los config.guess de 2010 no conocen aarch64
           for f in config.guess config.sub; do
-            find binutils-2.19.1 gcc-4.4.0 -name $f -exec cp /usr/share/misc/$f {} \;
+            find src-gcc src-binutils -name "$f" -exec cp "/usr/share/misc/$f" {} \;
           done
 
-      - name: Compilar toolchain
+      - name: Compilar las herramientas de host para arm64
         run: |
-          export PREFIX=$PWD/android-ndk-r3/build/prebuilt/linux-x86/arm-eabi-4.4.0
-          export CC="gcc -std=gnu89 -fcommon" LDFLAGS=-static MAKEINFO=true
-          rm -rf "$PREFIX"
+          ROOT="$PWD"
+          NDK="$ROOT/android-ndk-r3"
+          export CC="gcc -std=gnu89 -fcommon" CXX="g++ -std=gnu++98"
+          export CFLAGS="-O2 -w" CXXFLAGS="-O2 -w" MAKEINFO=true
 
-          mkdir b-binutils && cd b-binutils
-          ../binutils-2.19.1/configure --target=arm-eabi --prefix=$PREFIX --disable-nls --disable-werror
-          make -j$(nproc) MAKEINFO=true
-          make install MAKEINFO=true
-          cd ..
+          mapfile -t DRIVERS < <(find "$NDK" -type f -name arm-eabi-gcc)
+          test ${#DRIVERS[@]} -gt 0 || { echo "No hay toolchains en el zip"; exit 1; }
 
-          export PATH=$PREFIX/bin:$PATH
-          mkdir b-gcc && cd b-gcc
-          ../gcc-4.4.0/configure --target=arm-eabi --prefix=$PREFIX \
-            --enable-languages=c,c++ --without-headers --with-newlib \
-            --disable-shared --disable-threads --disable-libssp --disable-nls
-          make -j$(nproc) all-gcc all-target-libgcc MAKEINFO=true
-          make install-gcc install-target-libgcc MAKEINFO=true
+          for driver in "${DRIVERS[@]}"; do
+            TC=$(dirname "$(dirname "$driver")")
+            VER=$(basename "$TC"); VER=${VER#arm-eabi-}
+            OUT="$ROOT/out-$VER"
+            echo "::group::GCC $VER"
+            test -d "src-gcc/gcc-$VER" || { echo "Falta src-gcc/gcc-$VER"; exit 1; }
 
-      - name: Adaptar scripts y empaquetar
+            # Reutiliza las opciones con las que Google configuró el binario original
+            ORIG=$(strings "$driver" | grep -m1 -- '--target=arm-eabi' || true)
+            echo "Configuración original: $ORIG"
+            OPTS=()
+            for o in $ORIG; do
+              case "$o" in
+                --with-gmp*|--with-mpfr*|--with-sysroot*|--with-build*|--with-pkgversion*|--with-bugurl*) ;;
+                --enable-*|--disable-*|--with-*) OPTS+=("$o") ;;
+              esac
+            done
+            if [ ${#OPTS[@]} -eq 0 ]; then
+              OPTS=(--with-gnu-as --with-gnu-ld --enable-languages=c,c++
+                    --disable-libssp --disable-nls)
+            fi
+
+            COMMON=(--build=aarch64-unknown-linux-gnu --host=aarch64-unknown-linux-gnu
+                    --target=arm-eabi --prefix="$OUT" --with-sysroot="$OUT/sysroot"
+                    --disable-nls --disable-werror)
+
+            mkdir -p "build-binutils-$VER" "build-gcc-$VER" "$OUT/sysroot"
+            ( cd "build-binutils-$VER"
+              "$ROOT/src-binutils/binutils-2.19/configure" "${COMMON[@]}"
+              make -j"$(nproc)"
+              make install )
+
+            # Solo el compilador: las librerías ARM se toman del NDK original
+            ( cd "build-gcc-$VER"
+              export PATH="$OUT/bin:$PATH"
+              "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}"
+              make -j"$(nproc)" all-gcc
+              make install-gcc )
+            echo "::endgroup::"
+
+            # Reemplaza cada ejecutable x86 por su equivalente arm64
+            while IFS= read -r -d '' f; do
+              file -b "$f" | grep -q 'ELF 32-bit.*Intel 80386.*executable' || continue
+              rel=${f#"$TC"/}
+              if [ -f "$OUT/$rel" ]; then
+                cp --remove-destination "$OUT/$rel" "$f"
+                strip "$f"
+              elif [[ $rel == bin/arm-eabi-gdb ]]; then
+                rm "$f"; ln -s /usr/bin/gdb-multiarch "$f"
+              else
+                echo "::warning::Sin versión arm64, se elimina: $VER/$rel"
+                rm "$f"
+              fi
+            done < <(find "$TC" -type f -print0)
+          done
+
+      - name: Adaptar la detección del host
         run: |
-          grep -rl 'uname -m' android-ndk-r3/build | xargs -r sed -i 's/uname -m/echo x86/g'
-          zip -qry ndk-r3-host-arm64.zip android-ndk-r3
+          # r3 no conoce aarch64; se hace pasar por x86 para usar prebuilt/linux-x86
+          grep -rlE 'uname -m' android-ndk-r3/build \
+            | xargs -r sed -i 's/uname -m/echo x86/g'
+
+      - name: Probar
+        run: |
+          cd android-ndk-r3
+          build/host-setup.sh
+          make APP=hello-jni V=1
+          so=$(find apps/hello-jni -name 'libhello-jni.so' | head -n1)
+          test -n "$so"
+          file "$so"
+          rm -rf out apps/hello-jni/libs
+
+      - name: Empaquetar
+        run: tar -c android-ndk-r3 | xz -T0 > android-ndk-r3-linux-arm64.tar.xz
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ndk-r3-host-arm64
-          path: ndk-r3-host-arm64.zip
+          name: android-ndk-r3-linux-arm64
+          path: android-ndk-r3-linux-arm64.tar.xz
+          compression-level: 0
