@@ -2,6 +2,11 @@ name: Android NDK r3 para Linux arm64
 
 on:
   workflow_dispatch:
+    inputs:
+      url:
+        description: "URL propia del zip r3 linux-x86 (opcional)"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -21,12 +26,25 @@ jobs:
             bison flex gawk m4 autotools-dev libgmp-dev libmpfr-dev zlib1g-dev \
             gdb-multiarch
 
-      - name: Descargar NDK r3 oficial (x86)
+      - name: Descargar NDK r3 (x86)
+        env:
+          URL_PROPIA: ${{ inputs.url }}
         run: |
-          curl -fL --retry 3 -o ndk.zip \
-            https://dl.google.com/android/ndk/android-ndk-r3-linux-x86.zip
-          sha256sum ndk.zip
-          unzip -q ndk.zip
+          ORIG=dl.google.com/android/ndk/android-ndk-r3-linux-x86.zip
+          for u in "$URL_PROPIA" \
+                   "https://web.archive.org/web/2010id_/http://$ORIG" \
+                   "https://web.archive.org/web/2011id_/http://$ORIG"; do
+            [ -n "$u" ] || continue
+            echo "Probando $u"
+            if curl -fL --retry 3 -o ndk.zip "$u" && unzip -tq ndk.zip; then
+              sha256sum ndk.zip
+              unzip -q ndk.zip
+              test -d android-ndk-r3 || { echo "El zip no es el NDK r3"; exit 1; }
+              exit 0
+            fi
+          done
+          echo "::error::No se pudo descargar el r3. Pasa tu propia URL en el campo url."
+          exit 1
 
       - name: Fuentes de la toolchain (estado de marzo 2010)
         run: |
