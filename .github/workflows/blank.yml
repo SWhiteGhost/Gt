@@ -85,15 +85,15 @@ jobs:
 
             ( cd "build-binutils-$NAME"
               "$ROOT/src-binutils/binutils-2.19/configure" "${COMMON[@]}"
-              make -j"$(nproc)"
-              make install )
+              make -j"$(nproc)" MAKEINFO=true
+              make install MAKEINFO=true )
 
             # Solo el compilador: las librerías de Android se toman del NDK original
             ( cd "build-gcc-$NAME"
               export PATH="$OUT/bin:$PATH"
               "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}"
-              make -j"$(nproc)" all-gcc
-              make install-gcc )
+              make -j"$(nproc)" all-gcc MAKEINFO=true
+              make install-gcc MAKEINFO=true )
             echo "::endgroup::"
 
             # Reemplaza cada ejecutable x86 por su equivalente arm64
