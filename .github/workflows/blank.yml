@@ -1,4 +1,4 @@
-name: Android NDK r5c para Linux arm64
+name: Android NDK r8e para Linux arm64
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04-arm
     container: ubuntu:22.04
-    timeout-minutes: 240
+    timeout-minutes: 360
     defaults:
       run:
         shell: bash
@@ -18,23 +18,24 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential git curl ca-certificates bzip2 xz-utils file \
-            bison flex gawk m4 autotools-dev libgmp-dev libmpfr-dev zlib1g-dev \
-            gdb-multiarch
+            bison flex gawk m4 autotools-dev libgmp-dev libmpfr-dev libmpc-dev \
+            zlib1g-dev gdb-multiarch
 
-      - name: Descargar NDK r5c (linux-x86)
+      - name: Descargar NDK r8e (linux-x86_64)
         run: |
-          curl -fL --retry 3 -o ndk.tar.bz2 \
-            https://archive.org/download/android-ndk-r5c/android-ndk-r5c-linux-x86.tar.bz2
+          curl -fL --retry 5 -o ndk.tar.bz2 \
+            https://archive.org/download/android-ndk-r8e-all/android-ndk-r8e-linux-x86_64.tar.bz2
           sha256sum ndk.tar.bz2
           tar -xjf ndk.tar.bz2
-          test -d android-ndk-r5c
+          rm ndk.tar.bz2
+          test -d android-ndk-r8e
 
-      - name: Fuentes de la toolchain (estado de mayo 2011)
+      - name: Fuentes de la toolchain (estado de marzo 2013)
         run: |
           for repo in gcc binutils; do
             git clone -q --filter=blob:none --no-checkout \
               "https://android.googlesource.com/toolchain/$repo" "src-$repo"
-            commit=$(git -C "src-$repo" rev-list -n1 --before=2011-06-01 HEAD)
+            commit=$(git -C "src-$repo" rev-list -n1 --before=2013-04-01 HEAD)
             echo "$repo: $commit"
             git -C "src-$repo" checkout -q "$commit"
           done
@@ -46,17 +47,22 @@ jobs:
       - name: Compilar las herramientas de host para arm64
         run: |
           ROOT="$PWD"
-          NDK="$ROOT/android-ndk-r5c"
-          export CC="gcc -std=gnu89 -fcommon" CXX="g++ -std=gnu++98"
-          export CFLAGS="-O2 -w" CXXFLAGS="-O2 -w" MAKEINFO=true
+          NDK="$ROOT/android-ndk-r8e"
+          export CC="gcc -std=gnu89 -fcommon" CXX="g++ -std=gnu++98 -fcommon"
+          export CFLAGS="-O2 -w" CXXFLAGS="-O2 -w"
 
           count=0
-          for TC in "$NDK"/toolchains/*/prebuilt/linux-x86; do
-            NAME=$(basename "$(dirname "$(dirname "$TC")")")   # p. ej. arm-linux-androideabi-4.4.3
+          for TC in "$NDK"/toolchains/*/prebuilt/linux-x86_64; do
+            NAME=$(basename "$(dirname "$(dirname "$TC")")")   # p. ej. x86-4.7
+            DRIVER=$(find "$TC/bin" -name '*-gcc' -type f 2>/dev/null | head -n1)
+            [ -n "$DRIVER" ] || continue   # las de clang no traen *-gcc
             VER=${NAME##*-}
-            DRIVER=$(find "$TC/bin" -name '*-gcc' -type f | head -n1)
             TARGET=$(basename "$DRIVER"); TARGET=${TARGET%-gcc}
-            case "$TARGET" in arm*) ARCH=arm ;; *) ARCH=x86 ;; esac
+            case "$TARGET" in
+              arm*) ARCH=arm ;;
+              mips*) ARCH=mips ;;
+              *) ARCH=x86 ;;
+            esac
             OUT="$ROOT/out-$NAME"
             echo "::group::$NAME ($TARGET)"
             test -d "src-gcc/gcc-$VER" || { echo "Falta src-gcc/gcc-$VER"; exit 1; }
@@ -67,7 +73,9 @@ jobs:
             OPTS=()
             for o in $ORIG; do
               case "$o" in
-                --with-gmp*|--with-mpfr*|--with-sysroot*|--with-build*|--with-pkgversion*|--with-bugurl*) ;;
+                --with-gmp*|--with-mpfr*|--with-mpc*|--with-cloog*|--with-ppl*|--with-isl*) ;;
+                --with-libelf*|--with-host-libstdcxx*|--enable-cloog*|--enable-graphite*) ;;
+                --with-sysroot*|--with-build*|--with-pkgversion*|--with-bugurl*) ;;
                 --enable-*|--disable-*|--with-*) OPTS+=("$o") ;;
               esac
             done
@@ -77,14 +85,17 @@ jobs:
             fi
 
             mkdir -p "$OUT/sysroot" "build-binutils-$NAME" "build-gcc-$NAME"
-            cp -a "$NDK/platforms/android-9/arch-$ARCH/usr" "$OUT/sysroot/"
+            cp -a "$NDK/platforms/android-14/arch-$ARCH/usr" "$OUT/sysroot/"
 
             COMMON=(--build=aarch64-unknown-linux-gnu --host=aarch64-unknown-linux-gnu
                     --target="$TARGET" --prefix="$OUT" --with-sysroot="$OUT/sysroot"
                     --disable-nls --disable-werror)
 
+            GOLD=(--enable-plugins)
+            [ "$ARCH" = mips ] || GOLD+=(--enable-gold --enable-ld=default)
+
             ( cd "build-binutils-$NAME"
-              "$ROOT/src-binutils/binutils-2.19/configure" "${COMMON[@]}"
+              "$ROOT/src-binutils/binutils-2.21/configure" "${COMMON[@]}" "${GOLD[@]}"
               make -j"$(nproc)" MAKEINFO=true
               make install MAKEINFO=true )
 
@@ -92,17 +103,17 @@ jobs:
             ( cd "build-gcc-$NAME"
               export PATH="$OUT/bin:$PATH"
               "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}"
-              make -j"$(nproc)" all-gcc MAKEINFO=true
-              make install-gcc MAKEINFO=true )
+              make -j"$(nproc)" all-gcc all-lto-plugin MAKEINFO=true
+              make install-gcc install-lto-plugin MAKEINFO=true )
             echo "::endgroup::"
 
-            # Reemplaza cada ejecutable x86 por su equivalente arm64
+            # Reemplaza cada binario x86_64 por su equivalente arm64
             while IFS= read -r -d '' f; do
-              file -b "$f" | grep -q 'ELF 32-bit.*Intel 80386' || continue
+              file -b "$f" | grep -q 'ELF 64-bit.*x86-64' || continue
               rel=${f#"$TC"/}
               if [ -f "$OUT/$rel" ]; then
                 cp --remove-destination "$OUT/$rel" "$f"
-                strip "$f"
+                strip --strip-unneeded "$f"
               elif [[ $rel == bin/*-gdb ]]; then
                 rm "$f"; ln -s /usr/bin/gdb-multiarch "$f"
               else
@@ -110,13 +121,14 @@ jobs:
                 rm "$f"
               fi
             done < <(find "$TC" -type f -print0)
+            rm -rf "build-binutils-$NAME" "build-gcc-$NAME"
             count=$((count+1))
           done
           test "$count" -gt 0
 
           # make, awk y demás utilidades que trae el NDK
-          for f in "$NDK"/prebuilt/linux-x86/bin/*; do
-            [ -f "$f" ] && file -b "$f" | grep -q 'ELF 32-bit.*Intel 80386' || continue
+          for f in "$NDK"/prebuilt/linux-x86_64/bin/*; do
+            [ -f "$f" ] && file -b "$f" | grep -q 'ELF 64-bit.*x86-64' || continue
             name=$(basename "$f")
             if command -v "$name" >/dev/null; then
               cp --remove-destination "$(readlink -f "$(command -v "$name")")" "$f"
@@ -126,26 +138,30 @@ jobs:
             fi
           done
 
+          # Clang 3.1/3.2 no se recompila: se quita para no dejar binarios x86_64
+          rm -rf "$NDK"/toolchains/llvm-*
+
       - name: Adaptar la detección del host
         run: |
-          # r5c no conoce aarch64; se hace pasar por x86 para usar prebuilt/linux-x86
-          cd android-ndk-r5c
+          # r8e no conoce aarch64; se hace pasar por x86_64 para usar linux-x86_64
+          cd android-ndk-r8e
           grep -rlI 'uname -m' build ndk-build ndk-gdb \
-            | xargs -r sed -i 's/uname -m/echo x86/g'
+            | xargs -r sed -i 's/uname -m/echo x86_64/g'
 
       - name: Empaquetar
-        run: tar -c android-ndk-r5c | xz -T0 > android-ndk-r5c-linux-arm64.tar.xz
+        run: tar -c android-ndk-r8e | xz -T0 > android-ndk-r8e-linux-arm64.tar.xz
 
       - uses: actions/upload-artifact@v4
         with:
-          name: android-ndk-r5c-linux-arm64
-          path: android-ndk-r5c-linux-arm64.tar.xz
+          name: android-ndk-r8e-linux-arm64
+          path: android-ndk-r8e-linux-arm64.tar.xz
           compression-level: 0
 
       - name: Probar
         run: |
-          # r5c solo trae toolchains ARM; x86 llegó en r6
-          cp -a android-ndk-r5c/samples/hello-jni prueba
-          android-ndk-r5c/ndk-build -C prueba V=1 \
-            APP_ABI="armeabi armeabi-v7a" APP_PLATFORM=android-9
-          file prueba/libs/*/*.so
+          for v in 4.6 4.7; do
+            cp -a android-ndk-r8e/samples/hello-jni "prueba-$v"
+            android-ndk-r8e/ndk-build -C "prueba-$v" NDK_TOOLCHAIN_VERSION=$v \
+              APP_ABI="armeabi armeabi-v7a x86 mips" APP_PLATFORM=android-14
+            file "prueba-$v"/libs/*/*.so
+          done
