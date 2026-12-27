@@ -1,199 +1,350 @@
-name: Android NDK r8e para Linux arm64
+name: NDK r10e para Linux arm64
 
 on:
   workflow_dispatch:
 
 jobs:
-  build:
+  scripts:
     runs-on: ubuntu-24.04-arm
-    container: ubuntu:22.04
-    timeout-minutes: 360
-    defaults:
-      run:
-        shell: bash
-
     steps:
-      - name: Dependencias
+      - name: Generar scripts
         run: |
+          mkdir ci
+          cat > ci/ndk.sh <<'FIN_NDK'
+          #!/bin/bash
+          # Uso: ndk.sh gcc <arch> <version> | ndk.sh llvm <version> | ndk.sh tools | ndk.sh assemble
+          # Se ejecuta dentro de un contenedor ubuntu:16.04 arm64
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential git curl ca-certificates bzip2 xz-utils file \
-            bison flex gawk m4 autotools-dev libgmp-dev libmpfr-dev libmpc-dev \
-            zlib1g-dev gdb-multiarch
+          apt-get install -y build-essential git curl ca-certificates unzip bison flex file xz-utils \
+            libgmp-dev libmpfr-dev libmpc-dev zlib1g-dev libncurses5-dev cmake python \
+            gawk mawk sed yasm make diffutils
 
-      - name: Descargar NDK r8e (linux-x86_64)
-        run: |
-          curl -fL --retry 5 -o ndk.tar.bz2 \
-            https://archive.org/download/android-ndk-r8e-all/android-ndk-r8e-linux-x86_64.tar.bz2
-          sha256sum ndk.tar.bz2
-          tar -xjf ndk.tar.bz2
-          rm ndk.tar.bz2
-          test -d android-ndk-r8e
+          W=/tmp/w; OUT=/work/out; O=$W/overlay
+          NDK=$W/android-ndk-r10e
+          HOST=prebuilt/linux-x86_64          # se conserva el nombre para no romper scripts
+          DATE="2015-04-07T11:32:42+0000"     # fecha de las fuentes de r10e
+          mkdir -p $W $OUT $O; cd $W
 
-      - name: Fuentes de la toolchain (estado de marzo 2013)
-        run: |
-          for repo in gcc binutils; do
-            git clone -q --filter=blob:none --no-checkout \
-              "https://android.googlesource.com/toolchain/$repo" "src-$repo"
-            commit=$(git -C "src-$repo" rev-list -n1 --before=2013-04-01 HEAD)
-            echo "$repo: $commit"
-            git -C "src-$repo" checkout -q "$commit"
-          done
-          # Los config.guess antiguos no conocen aarch64
-          for f in config.guess config.sub; do
-            find src-gcc src-binutils -name "$f" -exec cp "/usr/share/misc/$f" {} \;
-          done
+          curl -fL --retry 3 -o ndk.zip https://dl.google.com/android/repository/android-ndk-r10e-linux-x86_64.zip
+          unzip -q ndk.zip
 
-      - name: Compilar las herramientas de host para arm64
-        run: |
-          ROOT="$PWD"
-          NDK="$ROOT/android-ndk-r8e"
-          export CC="gcc -std=gnu89 -fcommon" CXX="g++ -std=gnu++98 -fcommon"
-          export CFLAGS="-O2 -w" CXXFLAGS="-O2 -w"
+          aosp() {  # aosp <repo> <carpeta>
+            git clone --filter=blob:none --no-checkout https://android.googlesource.com/$1 $2
+            local rev="" ref
+            for ref in origin/master origin/main; do
+              git -C $2 rev-parse -q --verify $ref >/dev/null || continue
+              rev=$(git -C $2 rev-list -n1 --before="$DATE" $ref)
+              [ -n "$rev" ] && break
+            done
+            test -n "$rev"
+            git -C $2 checkout -q $rev
+            echo "$1 $rev" >> $OUT/SOURCES-$NAME.txt
+          }
 
-          count=0
-          for TC in "$NDK"/toolchains/*/prebuilt/linux-x86_64; do
-            NAME=$(basename "$(dirname "$(dirname "$TC")")")   # p. ej. x86-4.7
-            DRIVER=$(find "$TC/bin" -name '*-gcc' -type f 2>/dev/null | head -n1)
-            [ -n "$DRIVER" ] || continue   # las de clang no traen *-gcc
-            VER=${NAME##*-}
-            TARGET=$(basename "$DRIVER"); TARGET=${TARGET%-gcc}
-            case "$TARGET" in
-              arm*) ARCH=arm ;;
-              mips*) ARCH=mips ;;
-              *) ARCH=x86 ;;
+          is_elf() { file -b "$1" | grep -qE "^ELF.*($2)"; }
+          strip_dir() { find "$@" -type f | while read -r f; do if is_elf "$f" aarch64; then strip "$f" || true; fi; done; }
+
+          # Enlazar gmp/mpfr/mpc de forma estatica (las distros nuevas no traen las versiones de 16.04)
+          static_libs() { rm -f /usr/lib/aarch64-linux-gnu/libgmp.so /usr/lib/aarch64-linux-gnu/libgmpxx.so \
+            /usr/lib/aarch64-linux-gnu/libmpfr.so /usr/lib/aarch64-linux-gnu/libmpc.so; }
+
+          build_gcc() {
+            local ARCH=$1 V=$2 T TC EXTRA="" GOLD="--enable-gold=default"
+            case $ARCH in
+              arm)    T=arm-linux-androideabi;  TC=$T-$V
+                      EXTRA="--with-arch=armv5te --with-float=soft --with-fpu=vfp" ;;
+              arm64)  T=aarch64-linux-android;  TC=$T-$V
+                      EXTRA="--enable-fix-cortex-a53-835769"; GOLD="--enable-gold --enable-ld=default" ;;
+              x86)    T=i686-linux-android;     TC=x86-$V;    EXTRA="--with-arch=i686" ;;
+              x86_64) T=x86_64-linux-android;   TC=x86_64-$V ;;
+              mips)   T=mipsel-linux-android;   TC=$T-$V;     EXTRA="--with-arch=mips32"; GOLD="" ;;
+              mips64) T=mips64el-linux-android; TC=$T-$V;     EXTRA="--with-arch=mips64r6"; GOLD="" ;;
             esac
-            OUT="$ROOT/out-$NAME"
-            echo "::group::$NAME ($TARGET)"
-            test -d "src-gcc/gcc-$VER" || { echo "Falta src-gcc/gcc-$VER"; exit 1; }
+            local DEST=$NDK/toolchains/$TC/$HOST P=$W/install
+            if [ ! -d $DEST ]; then echo "$TC no existe en r10e, se omite"; return 0; fi
+            static_libs
+            aosp toolchain/gcc $W/src-gcc
+            aosp toolchain/binutils $W/src-binutils
+            echo $V > src-gcc/gcc-$V/gcc/BASE-VER
+            mkdir -p $P/sysroot/usr
+            cp -a $NDK/platforms/android-21/arch-$ARCH/usr/include $P/sysroot/usr/
+            export LDFLAGS="-static-libstdc++ -static-libgcc"
 
-            # Reutiliza las opciones con las que Google configuró el binario original
-            ORIG=$(strings "$DRIVER" | grep -m1 -- "--target=$TARGET" || true)
-            echo "Configuración original: $ORIG"
-            OPTS=()
-            for o in $ORIG; do
-              case "$o" in
-                --with-gmp*|--with-mpfr*|--with-mpc*|--with-cloog*|--with-ppl*|--with-isl*) ;;
-                --with-libelf*|--with-host-libstdcxx*|--enable-cloog*|--enable-graphite*) ;;
-                --with-sysroot*|--with-build*|--with-pkgversion*|--with-bugurl*) ;;
-                --enable-*|--disable-*|--with-*) OPTS+=("$o") ;;
+            mkdir b-binutils; cd b-binutils
+            $W/src-binutils/binutils-2.25/configure --target=$T --prefix=$P --with-sysroot=$P/sysroot \
+              --disable-nls --disable-werror --enable-plugins $GOLD
+            make -j$(nproc) MAKEINFO=true
+            make install MAKEINFO=true
+
+            mkdir $W/b-gcc; cd $W/b-gcc
+            PATH=$P/bin:$PATH $W/src-gcc/gcc-$V/configure --target=$T --prefix=$P \
+              --with-sysroot=$P/sysroot --disable-bootstrap --disable-nls --disable-werror \
+              --enable-languages=c,c++ --enable-threads --enable-plugins --enable-initfini-array \
+              --enable-gnu-indirect-function --without-isl --without-cloog $EXTRA
+            PATH=$P/bin:$PATH make -j$(nproc) MAKEINFO=true all-gcc all-lto-plugin
+            PATH=$P/bin:$PATH make MAKEINFO=true install-gcc install-lto-plugin
+
+            # GDB (sin Python), solo para los toolchains 4.9
+            if [ $V = 4.9 ]; then
+              cd $W; aosp toolchain/gdb $W/src-gdb
+              local G=$(ls -d $W/src-gdb/gdb-* | sort -V | tail -1)
+              mkdir b-gdb; cd b-gdb
+              LDFLAGS=-static $G/configure --target=$T --prefix=$W/gdb --disable-nls --disable-werror \
+                --without-python --disable-sim --disable-tui
+              make -j$(nproc) MAKEINFO=true
+              make install MAKEINFO=true
+              cp $W/gdb/bin/$T-gdb $P/bin/
+            fi
+
+            strip_dir $P/bin $P/libexec $P/$T/bin
+            local X=$O/toolchains/$TC/$HOST
+            mkdir -p $X/$T
+            cp -a $P/bin $P/libexec $X/
+            cp -a $P/$T/bin $X/$T/
+          }
+
+          build_llvm() {
+            local V=$1 FULL
+            case $V in 3.5) FULL=3.5.2 ;; 3.6) FULL=3.6.2 ;; esac
+            git clone --depth 1 -b llvmorg-$FULL https://github.com/llvm/llvm-project.git
+            mkdir b-llvm; cd b-llvm
+            cmake $W/llvm-project/llvm -DCMAKE_BUILD_TYPE=Release \
+              -DLLVM_EXTERNAL_CLANG_SOURCE_DIR=$W/llvm-project/clang \
+              -DLLVM_TARGETS_TO_BUILD="ARM;AArch64;Mips;X86" \
+              -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_ZLIB=OFF \
+              -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
+              -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+            make -j$(nproc)
+
+            local OFF=$NDK/toolchains/llvm-$V/$HOST/bin X=$O/toolchains/llvm-$V/$HOST
+            mkdir -p $X/bin $X/lib/clang
+            cp -L bin/clang $X/bin/clang
+            cp -a lib/clang/$FULL $X/lib/clang/
+            local f n
+            for f in $OFF/*; do
+              n=$(basename $f)
+              case $n in
+                clang) ;;
+                clang*) ln -sf clang $X/bin/$n ;;
+                *) if [ -e bin/$n ]; then cp -L bin/$n $X/bin/$n; fi ;;
               esac
             done
-            if [ ${#OPTS[@]} -eq 0 ]; then
-              OPTS=(--with-gnu-as --with-gnu-ld --enable-languages=c,c++
-                    --disable-libssp --disable-nls)
-            fi
+            ln -sf clang $X/bin/clang++
+            strip_dir $X/bin
+            echo "llvm-project llvmorg-$FULL (sin parches de Android)" > $OUT/SOURCES-$NAME.txt
+          }
 
-            mkdir -p "$OUT/sysroot" "build-binutils-$NAME" "build-gcc-$NAME"
-            cp -a "$NDK/platforms/android-14/arch-$ARCH/usr" "$OUT/sysroot/"
+          build_tools() {
+            local B=$O/$HOST/bin
+            mkdir -p $B
+            cp -L /usr/bin/make /usr/bin/yasm /usr/bin/cmp /bin/sed /bin/echo $B/
+            cp -L /usr/bin/mawk $B/awk
+            aosp platform/ndk $W/ndk-src
+            local H=$W/ndk-src/sources/host-tools
+            g++ -O2 -s -static $H/ndk-depends/ndk-depends.cc -o $B/ndk-depends
+            mkdir obj; cd obj
+            for f in $H/ndk-stack/*.c; do gcc -O2 -I$H/ndk-stack -c $f; done
+            for f in $H/ndk-stack/elff/*.cc; do g++ -O2 -I$H/ndk-stack -c $f; done
+            g++ -s -static *.o -o $B/ndk-stack
+            cd $W
+            curl -fL --retry 3 -O https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
+            tar xzf Python-2.7.18.tgz; cd Python-2.7.18
+            ./configure --prefix=$O/$HOST
+            make -j$(nproc)
+            make install
+          }
 
-            COMMON=(--build=aarch64-unknown-linux-gnu --host=aarch64-unknown-linux-gnu
-                    --target="$TARGET" --prefix="$OUT" --with-sysroot="$OUT/sysroot"
-                    --disable-nls --disable-werror)
+          assemble() {
+            local removed=$W/removed.txt; : > $removed
+            # 1. Borrar los ejecutables x86 del host (todo ocurre dentro del contenedor)
+            find $NDK/toolchains/*/$HOST $NDK/$HOST -type f \
+                \( -path '*/bin/*' -o -path '*/libexec/*' -o -path '*/llvm-*/prebuilt/linux-x86_64/lib*/*.so' \
+                   -o -path "$NDK/prebuilt/*" \) |
+              while read -r f; do
+                case $f in */lib/clang/*|*/lib/gcc/*) continue ;; esac
+                if is_elf "$f" 'x86-64|Intel 80386'; then echo "${f#$NDK/}" >> $removed; rm "${f:?}"; fi
+              done
+            # 2. Copiar los binarios arm64
+            for t in /work/parts/*.tar; do tar -C $NDK -xf $t; done
+            # 3. Librerias de ejecucion de Android que venian con clang
+            local d new old
+            for d in $NDK/toolchains/llvm-*/$HOST/lib/clang; do
+              for new in $d/*.*.*; do
+                for old in $d/*; do
+                  if [ "$old" != "$new" ]; then cp -an $old/. $new/; fi
+                done
+              done
+            done
+            # 4. ndk-build y los scripts no reconocen un host aarch64
+            grep -rlI 'uname -m' $NDK/ndk-* $NDK/build | xargs sed -i 's/uname -m/echo x86_64/g'
+            # 5. Informe de lo que no se pudo reemplazar
+            while read -r f; do [ -e "$NDK/$f" ] || echo "$f"; done < $removed > $OUT/NO-REEMPLAZADOS.txt
+            local left
+            left=$(find $NDK/toolchains/*/$HOST/bin $NDK/toolchains/*/$HOST/libexec $NDK/$HOST/bin -type f \
+              -exec file {} + | grep -E 'ELF.*(x86-64|Intel 80386)' || true)
+            if [ -n "$left" ]; then echo "$left"; exit 1; fi
+            tar -C $W -cJf $OUT/android-ndk-r10e-linux-arm64.tar.xz android-ndk-r10e
+          }
 
-            GOLD=(--enable-plugins)
-            [ "$ARCH" = mips ] || GOLD+=(--enable-gold --enable-ld=default)
+          case $1 in
+            gcc)      NAME=gcc-$2-$3; build_gcc $2 $3 ;;
+            llvm)     NAME=llvm-$2;   build_llvm $2 ;;
+            tools)    NAME=tools;     build_tools ;;
+            assemble) NAME=assemble;  assemble; exit 0 ;;
+          esac
+          tar -C $O -cf $OUT/$NAME.tar .
+          FIN_NDK
+          cat > ci/test.sh <<'FIN_TEST'
+          #!/bin/bash
+          # Uso: test.sh <carpeta del NDK>. Compila con cada compilador y EJECUTA el resultado.
+          set -uo pipefail
+          NDK=$1; W=$(mktemp -d); mkdir -p $W/jni; fails=0
 
-            # La salida va a un log; si algo falla se muestran solo las líneas del error
-            LOG="$ROOT/log-$NAME.txt"
-            fallo() {
-              echo "::endgroup::"
-              echo "::error::Falló $1 en $NAME"
-              grep -nE -B6 'error:|error [0-9]|Error [0-9]|[*]{3}|undefined reference' "$LOG" | head -n 80 || true
-              echo "----- final del log -----"
-              tail -n 30 "$LOG"
-              exit 1
-            }
+          cat > $W/jni/hello.cpp <<'C'
+          #include <cstdio>
+          #include <stdexcept>
+          #include <vector>
+          int main() {
+            std::vector<int> v;
+            for (int i = 1; i <= 100; i++) v.push_back(i);
+            int s = 0;
+            for (size_t i = 0; i < v.size(); i++) s += v[i];
+            try { throw std::runtime_error("ndk-ok"); }
+            catch (const std::exception &e) { std::printf("%s %d\n", e.what(), s); }
+            return 0;
+          }
+          C
+          cat > $W/jni/lib.c <<'C'
+          int suma(int a, int b) { return a + b; }
+          C
+          cat > $W/jni/Android.mk <<'M'
+          LOCAL_PATH := $(call my-dir)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := hello
+          LOCAL_SRC_FILES := hello.cpp
+          LOCAL_CPPFLAGS := -fexceptions
+          LOCAL_LDFLAGS := -static
+          include $(BUILD_EXECUTABLE)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := suma
+          LOCAL_SRC_FILES := lib.c
+          include $(BUILD_SHARED_LIBRARY)
+          M
+          printf 'APP_PLATFORM := android-21\nAPP_STL := gnustl_static\nAPP_PIE := false\n' > $W/jni/Application.mk
 
-            ( cd "build-binutils-$NAME" &&
-              "$ROOT/src-binutils/binutils-2.21/configure" "${COMMON[@]}" "${GOLD[@]}" &&
-              make -j"$(nproc)" MAKEINFO=true &&
-              make install MAKEINFO=true ) > "$LOG" 2>&1 || fallo binutils
+          run() {  # run <abi> <binario>
+            case $1 in
+              armeabi*)  qemu-arm $2 ;;
+              arm64-v8a) $2 ;;                # nativo en el runner arm64
+              x86)       qemu-i386 $2 ;;
+              x86_64)    qemu-x86_64 $2 ;;
+              mips)      qemu-mipsel $2 ;;
+              mips64)    qemu-mips64el -cpu I6400 $2 ;;
+            esac
+          }
+          check() {  # check <nombre> <comando...>
+            local name=$1; shift
+            if "$@" > $W/log 2>&1; then echo "OK     $name"
+            else echo "FALLO  $name"; tail -30 $W/log; fails=$((fails+1)); fi
+          }
+          one() {  # one <abi> <compilador>
+            local d=$W/$1-$2
+            $NDK/ndk-build -C $W -B APP_ABI=$1 NDK_TOOLCHAIN_VERSION=$2 NDK_OUT=$d/obj NDK_LIBS_OUT=$d/libs V=1 &&
+            test -f $d/libs/$1/libsuma.so &&
+            [ "$(run $1 $d/libs/$1/hello)" = "ndk-ok 5050" ]
+          }
 
-            # Solo el compilador: las librerías de Android se toman del NDK original
-            ( cd "build-gcc-$NAME" &&
-              export PATH="$OUT/bin:$PATH" &&
-              "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}" --without-ppl --without-cloog &&
-              BUILD=(all-gcc) INST=(install-gcc) &&
-              # GCC 4.4.3 no tiene plugin de LTO
-              if grep -q '^all-lto-plugin:' Makefile; then
-                BUILD+=(all-lto-plugin); INST+=(install-lto-plugin)
-              fi &&
-              make -j"$(nproc)" "${BUILD[@]}" MAKEINFO=true &&
-              make "${INST[@]}" MAKEINFO=true ) >> "$LOG" 2>&1 || fallo GCC
-            echo "::endgroup::"
-
-            # Reemplaza cada binario x86_64 por su equivalente arm64
-            while IFS= read -r -d '' f; do
-              file -b "$f" | grep -q 'ELF 64-bit.*x86-64' || continue
-              rel=${f#"$TC"/}
-              if [ -f "$OUT/$rel" ]; then
-                cp --remove-destination "$OUT/$rel" "$f"
-                strip --strip-unneeded "$f"
-              elif [[ $rel == bin/*-gdb ]]; then
-                rm "$f"; ln -s /usr/bin/gdb-multiarch "$f"
-              else
-                echo "::warning::Sin versión arm64, se elimina: $NAME/$rel"
-                rm "$f"
-              fi
-            done < <(find "$TC" -type f -print0)
-            rm -rf "build-binutils-$NAME" "build-gcc-$NAME"
-            count=$((count+1))
+          for abi in armeabi armeabi-v7a arm64-v8a x86 x86_64 mips mips64; do
+            for tc in 4.8 4.9 clang3.5 clang3.6; do
+              case $abi/$tc in arm64-v8a/4.8|x86_64/4.8|mips64/4.8) continue ;; esac
+              check "$abi $tc" one $abi $tc
+            done
           done
-          test "$count" -gt 0
 
-          # make, awk y demás utilidades que trae el NDK
-          for f in "$NDK"/prebuilt/linux-x86_64/bin/*; do
-            [ -f "$f" ] && file -b "$f" | grep -q 'ELF 64-bit.*x86-64' || continue
-            name=$(basename "$f")
-            if command -v "$name" >/dev/null; then
-              cp --remove-destination "$(readlink -f "$(command -v "$name")")" "$f"
-            else
-              echo "::warning::Sin versión arm64, se elimina: $name"
-              rm "$f"
-            fi
+          H=$NDK/prebuilt/linux-x86_64/bin
+          check "python" $H/python -c 'import zlib, subprocess'
+          check "yasm" $H/yasm --version
+          check "make" $H/make --version
+          for g in $NDK/toolchains/*-4.9/prebuilt/linux-x86_64/bin/*-gdb; do
+            check "$(basename $g)" $g --version
           done
-
-          # Clang 3.1/3.2 no se recompila: se quita para no dejar binarios x86_64
-          rm -rf "$NDK"/toolchains/llvm-*
-
-      - name: Guardar logs si falla
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: logs
-          path: log-*.txt
-
-      - name: Adaptar la detección del host
-        run: |
-          # r8e no conoce aarch64; se hace pasar por x86_64 para usar linux-x86_64
-          cd android-ndk-r8e
-          grep -rlI 'uname -m' build ndk-build ndk-gdb \
-            | xargs -r sed -i 's/uname -m/echo x86_64/g'
-
-      - name: Crear el alias linux-x86
-        run: |
-          # En un host que no es x86_64, ndk-build busca en prebuilt/linux-x86
-          for d in android-ndk-r8e/prebuilt android-ndk-r8e/toolchains/*/prebuilt; do
-            if [ -d "$d/linux-x86_64" ] && [ ! -e "$d/linux-x86" ]; then
-              ln -s linux-x86_64 "$d/linux-x86"
-            fi
-          done
-
-      - name: Empaquetar
-        run: tar -c android-ndk-r8e | xz -T0 > android-ndk-r8e-linux-arm64.tar.xz
-
+          check "ndk-depends" $H/ndk-depends $W/arm64-v8a-4.9/libs/arm64-v8a/libsuma.so
+          check "ndk-stack" bash -c "echo | $H/ndk-stack -sym $W/arm64-v8a-4.9/obj/local/arm64-v8a"
+          echo "Fallos: $fails"
+          exit $((fails > 0))
+          FIN_TEST
       - uses: actions/upload-artifact@v4
         with:
-          name: android-ndk-r8e-linux-arm64
-          path: android-ndk-r8e-linux-arm64.tar.xz
-          compression-level: 0
+          name: scripts
+          path: ci/
 
-      - name: Probar
+  build:
+    needs: scripts
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - gcc arm 4.8
+          - gcc arm 4.9
+          - gcc arm64 4.9
+          - gcc x86 4.8
+          - gcc x86 4.9
+          - gcc x86_64 4.9
+          - gcc mips 4.8
+          - gcc mips 4.9
+          - gcc mips64 4.9
+          - llvm 3.5
+          - llvm 3.6
+          - tools
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: scripts
+          path: ci
+      - name: Compilar
+        run: docker run --rm -v "$PWD:/work" ubuntu:16.04 bash /work/ci/ndk.sh ${{ matrix.part }}
+      - name: Nombre del artefacto
+        id: n
+        run: echo "name=$(echo '${{ matrix.part }}' | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ steps.n.outputs.name }}
+          path: out/
+          retention-days: 3
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: scripts
+          path: ci
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Ensamblar
+        run: docker run --rm -v "$PWD:/work" ubuntu:16.04 bash /work/ci/ndk.sh assemble
+      - name: Probar compilando y ejecutando
         run: |
-          for v in 4.6 4.7; do
-            cp -a android-ndk-r8e/samples/hello-jni "prueba-$v"
-            android-ndk-r8e/ndk-build -C "prueba-$v" NDK_TOOLCHAIN_VERSION=$v \
-              APP_ABI="armeabi armeabi-v7a x86 mips" APP_PLATFORM=android-14
-            file "prueba-$v"/libs/*/*.so
-          done
+          sudo apt-get update
+          sudo apt-get install -y qemu-user file
+          tar -xf out/android-ndk-r10e-linux-arm64.tar.xz -C "$RUNNER_TEMP"
+          set -o pipefail
+          bash ci/test.sh "$RUNNER_TEMP/android-ndk-r10e" | sudo tee out/PRUEBAS.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-ndk-r10e-linux-arm64
+          path: |
+            out/android-ndk-r10e-linux-arm64.tar.xz
+            out/*.txt
+            parts/SOURCES-*.txt
+          compression-level: 0
