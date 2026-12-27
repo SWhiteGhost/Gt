@@ -171,6 +171,15 @@ jobs:
           grep -rlI 'uname -m' build ndk-build ndk-gdb \
             | xargs -r sed -i 's/uname -m/echo x86_64/g'
 
+      - name: Crear el alias linux-x86
+        run: |
+          # En un host que no es x86_64, ndk-build busca en prebuilt/linux-x86
+          for d in android-ndk-r8e/prebuilt android-ndk-r8e/toolchains/*/prebuilt; do
+            if [ -d "$d/linux-x86_64" ] && [ ! -e "$d/linux-x86" ]; then
+              ln -s linux-x86_64 "$d/linux-x86"
+            fi
+          done
+
       - name: Empaquetar
         run: tar -c android-ndk-r8e | xz -T0 > android-ndk-r8e-linux-arm64.tar.xz
 
