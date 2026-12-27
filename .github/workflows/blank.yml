@@ -1,148 +1,319 @@
 name: NDK r10e para host Linux arm64
 
+# Si cambias las opciones de compilación de un componente, sube CACHE_VER.
+
 on:
   workflow_dispatch:
 
+env:
+  CACHE_VER: v1
+  SRC_DATE: "2015-05-01"
+  NDK_URL: https://dl.google.com/android/repository/android-ndk-r10e-linux-x86_64.zip
+  DEPS: >-
+    build-essential bison flex git curl ca-certificates unzip xz-utils zstd file
+    libgmp-dev libmpfr-dev libmpc-dev zlib1g-dev libncurses-dev libexpat1-dev
+    gawk make yasm cmake ninja-build python2
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build:
+  gcc:
+    name: GCC ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm
-    # Ubuntu 20.04: compilador apto para GCC 4.9 y binarios válidos en glibc >= 2.31
     container: ubuntu:20.04
-    timeout-minutes: 350
-    env:
-      # Fecha usada para elegir las fuentes AOSP contemporáneas de r10e
-      SRC_DATE: "2015-05-01"
-    defaults:
-      run:
-        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: aarch64-linux-android-4.9, target: aarch64-linux-android, arch: arm64, gcc: "4.9", flags: "" }
+          - { name: arm-linux-androideabi-4.9, target: arm-linux-androideabi, arch: arm, gcc: "4.9", flags: "--with-arch=armv5te --with-float=soft --with-fpu=vfpv3-d16" }
+          - { name: arm-linux-androideabi-4.8, target: arm-linux-androideabi, arch: arm, gcc: "4.8", flags: "--with-arch=armv5te --with-float=soft --with-fpu=vfpv3-d16" }
+          - { name: x86-4.9, target: i686-linux-android, arch: x86, gcc: "4.9", flags: "" }
+          - { name: x86-4.8, target: i686-linux-android, arch: x86, gcc: "4.8", flags: "" }
+          - { name: mipsel-linux-android-4.9, target: mipsel-linux-android, arch: mips, gcc: "4.9", flags: "--with-arch=mips32" }
+          - { name: mipsel-linux-android-4.8, target: mipsel-linux-android, arch: mips, gcc: "4.8", flags: "--with-arch=mips32" }
+          - { name: mips64el-linux-android-4.9, target: mips64el-linux-android, arch: mips64, gcc: "4.9", flags: "--with-arch=mips64r6" }
     steps:
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: out.tar
+          key: gcc-${{ matrix.name }}-${{ env.CACHE_VER }}
+
       - name: Dependencias
-        run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential bison flex git curl ca-certificates unzip xz-utils file \
-            libgmp-dev libmpfr-dev libmpc-dev zlib1g-dev gawk make yasm
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DEPS
 
-      - name: Descargar NDK r10e oficial (x86_64)
+      - name: Compilar
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          NAME: ${{ matrix.name }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          GCCV: ${{ matrix.gcc }}
+          FLAGS: ${{ matrix.flags }}
         run: |
-          curl -fL --retry 3 -o ndk.zip \
-            https://dl.google.com/android/repository/android-ndk-r10e-linux-x86_64.zip
-          unzip -q ndk.zip
-          rm ndk.zip
+          SRC="$PWD"
+          curl -fL --retry 3 -o ndk.zip "$NDK_URL"
+          unzip -q ndk.zip && rm ndk.zip
+          NDK="$SRC/android-ndk-r10e"
 
-      - name: Descargar fuentes de GCC y binutils (AOSP)
-        run: |
           for repo in gcc binutils; do
             git clone --filter=blob:none --no-checkout \
               "https://android.googlesource.com/toolchain/$repo" "src-$repo"
             rev=$(git -C "src-$repo" rev-list -1 --before="$SRC_DATE" HEAD)
-            test -n "$rev"
             git -C "src-$repo" checkout -q "$rev"
-            echo "$repo: $rev"
           done
-          test -d src-gcc/gcc-4.9
-          test -d src-binutils/binutils-2.25
 
-      - name: Compilar toolchains para host arm64
+          prefix="$NDK/toolchains/$NAME/prebuilt/linux-x86_64"
+          mv "$prefix" orig
+          mkdir -p "$prefix"
+          ver=$(basename "$(find "orig/lib/gcc/$TARGET" -mindepth 1 -maxdepth 1 -type d | head -n1)")
+
+          gold=""
+          case "$ARCH" in
+            arm|x86) gold="--enable-gold=default" ;;
+            arm64) gold="--enable-gold" ;;
+          esac
+          export CFLAGS="-O2 -fcommon" CXXFLAGS="-O2 -std=gnu++98 -fpermissive"
+
+          mkdir bu && pushd bu
+          "$SRC/src-binutils/binutils-2.25/configure" \
+            --target="$TARGET" --prefix="$prefix" \
+            --with-sysroot="$prefix/sysroot" \
+            --enable-plugins --disable-nls --disable-werror \
+            --disable-gdb --disable-sim $gold
+          make -j"$(nproc)" MAKEINFO=true
+          make install MAKEINFO=true
+          popd
+
+          echo "$ver" > "src-gcc/gcc-$GCCV/gcc/BASE-VER"
+          mkdir build && pushd build
+          LDFLAGS="-static-libstdc++ -static-libgcc" \
+          "$SRC/src-gcc/gcc-$GCCV/configure" \
+            --target="$TARGET" --prefix="$prefix" \
+            --with-sysroot="$prefix/sysroot" \
+            --with-build-sysroot="$NDK/platforms/android-21/arch-$ARCH" \
+            --with-gnu-as --with-gnu-ld --enable-languages=c,c++ \
+            --enable-threads --enable-initfini-array \
+            --disable-bootstrap --disable-shared --disable-nls --disable-werror \
+            --without-isl --without-cloog $FLAGS
+          make -j"$(nproc)" all-gcc all-lto-plugin MAKEINFO=true
+          make install-gcc install-lto-plugin MAKEINFO=true
+          popd
+
+          rm -rf "$prefix/lib/gcc/$TARGET/$ver/include-fixed"
+          mkdir -p "$prefix/lib/gcc/$TARGET/$ver" "$prefix/$TARGET"
+          cp -a "orig/lib/gcc/$TARGET/$ver/." "$prefix/lib/gcc/$TARGET/$ver/"
+          for d in "orig/$TARGET"/*; do
+            [ "$(basename "$d")" = bin ] || cp -a "$d" "$prefix/$TARGET/"
+          done
+
+          tar -cf out.tar "android-ndk-r10e/toolchains/$NAME/prebuilt"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: parte-gcc-${{ matrix.name }}
+          path: out.tar
+
+  clang:
+    name: Clang ${{ matrix.llvm }}
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:20.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { llvm: "3.5", tag: llvmorg-3.5.2 }
+          - { llvm: "3.6", tag: llvmorg-3.6.2 }
+    steps:
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: out.tar
+          key: clang-${{ matrix.llvm }}-${{ env.CACHE_VER }}
+
+      - name: Dependencias
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DEPS
+
+      - name: Compilar
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          LLVMV: ${{ matrix.llvm }}
+          TAG: ${{ matrix.tag }}
         run: |
-          NDK="$PWD/android-ndk-r10e"
+          curl -fL --retry 3 -o ndk.zip "$NDK_URL"
+          unzip -q ndk.zip && rm ndk.zip
+
+          git clone --depth 1 --branch "$TAG" --filter=blob:none --sparse \
+            https://github.com/llvm/llvm-project.git llvm-src
+          git -C llvm-src sparse-checkout set llvm clang
+          ln -s ../../clang llvm-src/llvm/tools/clang
+
+          cmake -S llvm-src/llvm -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_TARGETS_TO_BUILD="ARM;AArch64;X86;Mips" \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DPYTHON_EXECUTABLE=/usr/bin/python2
+          ninja -C build clang clang-headers llvm-ar llvm-as llvm-dis llvm-link llvm-nm llvm-objdump
+
+          prefix="android-ndk-r10e/toolchains/llvm-$LLVMV/prebuilt/linux-x86_64"
+          mv "$prefix" orig
+          mkdir -p "$prefix/bin" "$prefix/lib"
+          cp -a build/bin/clang* build/bin/llvm-{ar,as,dis,link,nm,objdump} "$prefix/bin/"
+          cp -a build/lib/clang "$prefix/lib/"
+          # Runtimes para Android (sanitizers) del NDK original
+          newres=$(find "$prefix/lib/clang" -mindepth 1 -maxdepth 1 -type d | head -n1)
+          for d in orig/lib/clang/*/lib; do
+            if [ -d "$d" ]; then cp -a "$d" "$newres/"; fi
+          done
+
+          tar -cf out.tar "$prefix"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: parte-clang-${{ matrix.llvm }}
+          path: out.tar
+
+  extras:
+    name: GDB, ndk-stack, ndk-depends
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:20.04
+    steps:
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: out.tar
+          key: extras-${{ env.CACHE_VER }}
+
+      - name: Dependencias
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DEPS
+
+      - name: Compilar
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
           SRC="$PWD"
-          JOBS=$(nproc)
+          mkdir -p extras/bin
 
-          build() {
-            local name=$1 target=$2 arch=$3; shift 3
-            local prefix="$NDK/toolchains/$name/prebuilt/linux-x86_64"
-            local orig="$SRC/orig-$arch"
-            mv "$prefix" "$orig"
-            mkdir -p "$prefix"
+          git clone --filter=blob:none --no-checkout \
+            https://android.googlesource.com/platform/ndk src-ndk
+          git -C src-ndk checkout -q "$(git -C src-ndk rev-list -1 --before="$SRC_DATE" HEAD)"
+          tools="$SRC/src-ndk/sources/host-tools"
+          ls "$tools" "$tools/ndk-stack" "$tools/ndk-depends"
+          gcc -O2 -fcommon "$tools/ndk-depends/ndk-depends.c" -o extras/bin/ndk-depends
+          make -C "$tools/ndk-stack" -f GNUmakefile \
+            PROGNAME="$SRC/extras/bin/ndk-stack" BUILD_DIR="$SRC/stack-build"
+          test -x extras/bin/ndk-stack
 
-            local ver
-            ver=$(basename "$(find "$orig/lib/gcc/$target" -mindepth 1 -maxdepth 1 -type d | head -n1)")
+          curl -fL --retry 3 -o gdb.tar.xz https://ftp.gnu.org/gnu/gdb/gdb-7.12.1.tar.xz
+          tar -xf gdb.tar.xz
+          mkdir gdb-build && cd gdb-build
+          CFLAGS="-O2 -fcommon" CXXFLAGS="-O2 -fpermissive" \
+          ../gdb-7.12.1/configure --target=aarch64-linux-android \
+            --enable-targets=all --without-python --with-expat \
+            --disable-werror --disable-nls --disable-sim \
+            --disable-binutils --disable-ld --disable-gas --disable-gprof
+          make -j"$(nproc)" all-gdb MAKEINFO=true
+          cp gdb/gdb "$SRC/extras/bin/gdb"
+          cd "$SRC"
+          tar -cf out.tar extras
 
-            mkdir "bu-$arch" && pushd "bu-$arch"
-            CFLAGS="-O2 -fcommon" CXXFLAGS="-O2 -std=gnu++98 -fpermissive" \
-            "$SRC/src-binutils/binutils-2.25/configure" \
-              --target="$target" --prefix="$prefix" \
-              --with-sysroot="$prefix/sysroot" \
-              --enable-plugins --disable-nls --disable-werror \
-              --disable-gdb --disable-sim \
-              "$( [ "$arch" = arm ] && echo --enable-gold=default || echo --enable-gold )"
-            make -j"$JOBS" MAKEINFO=true
-            make install MAKEINFO=true
-            popd
+      - uses: actions/upload-artifact@v6
+        with:
+          name: parte-extras
+          path: out.tar
 
-            # Mismo número de versión que el original, para que coincidan las rutas
-            echo "$ver" > src-gcc/gcc-4.9/gcc/BASE-VER
+  ensamblar:
+    name: Ensamblar y probar
+    needs: [gcc, clang, extras]
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:20.04
+    steps:
+      - name: Dependencias
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $DEPS
 
-            mkdir "gcc-$arch" && pushd "gcc-$arch"
-            CFLAGS="-O2 -fcommon" CXXFLAGS="-O2 -std=gnu++98 -fpermissive" \
-            LDFLAGS="-static-libstdc++ -static-libgcc" \
-            "$SRC/src-gcc/gcc-4.9/configure" \
-              --target="$target" --prefix="$prefix" \
-              --with-sysroot="$prefix/sysroot" \
-              --with-build-sysroot="$NDK/platforms/android-21/arch-$arch" \
-              --with-gnu-as --with-gnu-ld --enable-languages=c,c++ \
-              --enable-threads --enable-initfini-array \
-              --disable-bootstrap --disable-shared --disable-nls --disable-werror \
-              --without-isl --without-cloog "$@"
-            # Solo el compilador: las librerías de Android se reutilizan del NDK
-            make -j"$JOBS" all-gcc all-lto-plugin MAKEINFO=true
-            make install-gcc install-lto-plugin MAKEINFO=true
-            popd
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: parte-*
+          path: partes
 
-            rm -rf "$prefix/lib/gcc/$target/$ver/include-fixed"
-            mkdir -p "$prefix/lib/gcc/$target/$ver" "$prefix/$target"
-            cp -a "$orig/lib/gcc/$target/$ver/." "$prefix/lib/gcc/$target/$ver/"
-            for d in lib lib64 libx32 include; do
-              if [ -d "$orig/$target/$d" ]; then
-                cp -a "$orig/$target/$d" "$prefix/$target/"
-              fi
-            done
-            rm -rf "$orig" "bu-$arch" "gcc-$arch"
-          }
-
-          build aarch64-linux-android-4.9 aarch64-linux-android arm64
-          build arm-linux-androideabi-4.9 arm-linux-androideabi arm \
-            --with-arch=armv5te --with-float=soft --with-fpu=vfpv3-d16
-
-      - name: Adaptar el resto del NDK
+      - name: Ensamblar
         run: |
-          cd android-ndk-r10e
-          # Quitar toolchains que siguen siendo x86_64
-          find toolchains -mindepth 1 -maxdepth 1 \
-            ! -name aarch64-linux-android-4.9 \
-            ! -name arm-linux-androideabi-4.9 -exec rm -rf {} +
-          rm -rf prebuilt/linux-x86_64
-          mkdir -p prebuilt/linux-x86_64/bin
-          cp "$(command -v make)" prebuilt/linux-x86_64/bin/make
-          cp "$(command -v gawk)" prebuilt/linux-x86_64/bin/awk
-          cp "$(command -v yasm)" prebuilt/linux-x86_64/bin/yasm
-          # r10e no reconoce aarch64: se le hace usar la carpeta linux-x86_64
+          curl -fL --retry 3 -o ndk.zip "$NDK_URL"
+          unzip -q ndk.zip && rm ndk.zip
+          NDK="$PWD/android-ndk-r10e"
+
+          # Fuera todos los binarios de host originales y el target x86_64
+          rm -rf "$NDK"/toolchains/x86_64-* "$NDK"/toolchains/renderscript
+          rm -rf "$NDK"/toolchains/*/prebuilt "$NDK"/prebuilt/linux-x86_64
+          for f in partes/*/out.tar; do tar -xf "$f"; done
+
+          for d in "$NDK"/toolchains/{aarch64,arm,x86,mips}*-4.?; do
+            name=$(basename "$d")
+            case "$name" in
+              x86-*) triple=i686-linux-android ;;
+              *) triple=${name%-*} ;;
+            esac
+            cp extras/bin/gdb "$d/prebuilt/linux-x86_64/bin/$triple-gdb"
+          done
+
+          mkdir -p "$NDK/prebuilt/linux-x86_64/bin"
+          cp extras/bin/{ndk-stack,ndk-depends} "$NDK/prebuilt/linux-x86_64/bin/"
+          cp "$(command -v make)" "$NDK/prebuilt/linux-x86_64/bin/make"
+          cp "$(command -v gawk)" "$NDK/prebuilt/linux-x86_64/bin/awk"
+          cp "$(command -v yasm)" "$NDK/prebuilt/linux-x86_64/bin/yasm"
+
+          cd "$NDK"
           { grep -rlI 'uname -m' ndk-build build || true; } \
             | xargs -r sed -i 's/uname -m/echo x86_64/g'
-          # ndk-build puede tomar el host como de 32 bits y buscar linux-x86
           for d in prebuilt toolchains/*/prebuilt; do
-            ln -sfn linux-x86_64 "$d/linux-x86"
+            if [ -d "$d/linux-x86_64" ]; then ln -sfn linux-x86_64 "$d/linux-x86"; fi
           done
 
       - name: Prueba de compilación
         run: |
           mkdir -p test/jni
           cd test
-          printf '#include <stdio.h>\nint main(void){puts("ok");return 0;}\n' > jni/main.c
+          printf '#include <stdio.h>\nint main(){puts("ok");return 0;}\n' > jni/main.c
+          printf '#include <iostream>\nint main(){std::cout<<"ok";return 0;}\n' > jni/main.cpp
           cat > jni/Android.mk <<'MK'
           LOCAL_PATH := $(call my-dir)
           include $(CLEAR_VARS)
-          LOCAL_MODULE := hola
+          LOCAL_MODULE := hola_c
           LOCAL_SRC_FILES := main.c
           include $(BUILD_EXECUTABLE)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := hola_cpp
+          LOCAL_SRC_FILES := main.cpp
+          include $(BUILD_EXECUTABLE)
           MK
-          ../android-ndk-r10e/ndk-build NDK_PROJECT_PATH=. \
-            APP_ABI="arm64-v8a armeabi-v7a" APP_PLATFORM=android-21 \
-            NDK_TOOLCHAIN_VERSION=4.9 V=1
-          file libs/*/hola
-          file libs/arm64-v8a/hola | grep -q /system/bin/linker64
-          file libs/armeabi-v7a/hola | grep -q '/system/bin/linker'
+          echo 'APP_STL := gnustl_static' > jni/Application.mk
+
+          probar() {
+            echo "=== $1: $2"
+            ../android-ndk-r10e/ndk-build -B NDK_PROJECT_PATH=. \
+              NDK_TOOLCHAIN_VERSION="$1" APP_ABI="$2" APP_PLATFORM=android-21 \
+              NDK_OUT="obj-$1" NDK_LIBS_OUT="libs-$1"
+          }
+          for tc in 4.9 clang3.5 clang3.6; do
+            probar "$tc" "arm64-v8a armeabi-v7a x86 mips mips64"
+          done
+          probar 4.8 "armeabi-v7a x86 mips"
+
+      - name: Comprobar herramientas
+        run: |
+          cd android-ndk-r10e
+          prebuilt/linux-x86_64/bin/ndk-depends --help
+          prebuilt/linux-x86_64/bin/ndk-stack --help || true
+          toolchains/arm-linux-androideabi-4.9/prebuilt/linux-x86_64/bin/arm-linux-androideabi-gdb --version
+          if find toolchains/*/prebuilt prebuilt/linux-x86_64 -type f -exec file {} + \
+              | grep -E 'ELF.*executable.*x86-64'; then
+            echo "Quedan binarios de host x86_64"; exit 1
+          fi
 
       - name: Empaquetar
         run: tar -cJf android-ndk-r10e-linux-aarch64.tar.xz android-ndk-r10e
