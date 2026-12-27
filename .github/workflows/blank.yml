@@ -83,7 +83,7 @@ jobs:
               --with-build-sysroot="$NDK/platforms/android-21/arch-$arch" \
               --with-gnu-as --with-gnu-ld --enable-languages=c,c++ \
               --enable-threads --enable-initfini-array \
-              --disable-bootstrap --disable-nls --disable-werror \
+              --disable-bootstrap --disable-shared --disable-nls --disable-werror \
               --without-isl --without-cloog "$@"
             # Solo el compilador: las librerías de Android se reutilizan del NDK
             make -j"$JOBS" all-gcc all-lto-plugin MAKEINFO=true
