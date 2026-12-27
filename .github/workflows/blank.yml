@@ -120,6 +120,10 @@ jobs:
           # r10e no reconoce aarch64: se le hace usar la carpeta linux-x86_64
           { grep -rlI 'uname -m' ndk-build build || true; } \
             | xargs -r sed -i 's/uname -m/echo x86_64/g'
+          # ndk-build puede tomar el host como de 32 bits y buscar linux-x86
+          for d in prebuilt toolchains/*/prebuilt; do
+            ln -sfn linux-x86_64 "$d/linux-x86"
+          done
 
       - name: Prueba de compilación
         run: |
