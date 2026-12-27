@@ -148,9 +148,11 @@ jobs:
           curl -fL --retry 3 -o ndk.zip "$NDK_URL"
           unzip -q ndk.zip && rm ndk.zip
 
-          git clone --depth 1 --branch "$TAG" --filter=blob:none --sparse \
+          git clone --depth 1 --branch "$TAG" --filter=blob:none --no-checkout \
             https://github.com/llvm/llvm-project.git llvm-src
+          git -C llvm-src sparse-checkout init --cone
           git -C llvm-src sparse-checkout set llvm clang
+          git -C llvm-src checkout -q "$TAG"
           ln -s ../../clang llvm-src/llvm/tools/clang
 
           cmake -S llvm-src/llvm -B build -G Ninja \
@@ -204,7 +206,7 @@ jobs:
           git -C src-ndk checkout -q "$(git -C src-ndk rev-list -1 --before="$SRC_DATE" HEAD)"
           tools="$SRC/src-ndk/sources/host-tools"
           ls "$tools" "$tools/ndk-stack" "$tools/ndk-depends"
-          gcc -O2 -fcommon "$tools/ndk-depends/ndk-depends.c" -o extras/bin/ndk-depends
+          g++ -O2 -fpermissive "$tools/ndk-depends/ndk-depends.cc" -o extras/bin/ndk-depends
           make -C "$tools/ndk-stack" -f GNUmakefile \
             PROGNAME="$SRC/extras/bin/ndk-stack" BUILD_DIR="$SRC/stack-build"
           test -x extras/bin/ndk-stack
