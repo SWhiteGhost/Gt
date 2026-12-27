@@ -1,31 +1,33 @@
-name: NDK r10e para Linux arm64
+name: NDK r10e para Linux arm64 (compilacion cruzada)
 
 on:
   workflow_dispatch:
 
 jobs:
   scripts:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     steps:
       - name: Generar scripts
         run: |
           mkdir ci
-          cat > ci/ndk.sh <<'FIN_NDK'
+          cat > ci/ndk.sh <<'FIN_0'
           #!/bin/bash
           # Uso: ndk.sh gcc <arch> <version> | ndk.sh llvm <version> | ndk.sh tools | ndk.sh assemble
-          # Se ejecuta dentro de un contenedor ubuntu:16.04 arm64
+          # Se ejecuta en un contenedor ubuntu:16.04 x86_64 y genera binarios arm64
           set -euxo pipefail
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
-          apt-get install -y build-essential git curl ca-certificates unzip bison flex file xz-utils \
-            libgmp-dev libmpfr-dev libmpc-dev zlib1g-dev libncurses5-dev cmake python \
-            gawk mawk sed yasm make diffutils
+          apt-get install -y build-essential gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            git curl ca-certificates unzip bison flex file xz-utils cmake python
 
           W=/tmp/w; OUT=/work/out; O=$W/overlay
           NDK=$W/android-ndk-r10e
           HOST=prebuilt/linux-x86_64          # se conserva el nombre para no romper scripts
           DATE="2015-04-07T11:32:42+0000"     # fecha de las fuentes de r10e
           mkdir -p $W $OUT $O; cd $W
+          B=x86_64-linux-gnu; A=aarch64-linux-gnu; HL=$W/hostlibs
+          STATIC="-static-libstdc++ -static-libgcc"
+          get() { curl -fL --retry 3 "$1" | tar -x$2; }
 
           curl -fL --retry 3 -o ndk.zip https://dl.google.com/android/repository/android-ndk-r10e-linux-x86_64.zip
           unzip -q ndk.zip
@@ -44,11 +46,8 @@ jobs:
           }
 
           is_elf() { file -b "$1" | grep -qE "^ELF.*($2)"; }
-          strip_dir() { find "$@" -type f | while read -r f; do if is_elf "$f" aarch64; then strip "$f" || true; fi; done; }
+          strip_dir() { find "$@" -type f | while read -r f; do if is_elf "$f" aarch64; then $A-strip "$f" || true; fi; done; }
 
-          # Enlazar gmp/mpfr/mpc de forma estatica (las distros nuevas no traen las versiones de 16.04)
-          static_libs() { rm -f /usr/lib/aarch64-linux-gnu/libgmp.so /usr/lib/aarch64-linux-gnu/libgmpxx.so \
-            /usr/lib/aarch64-linux-gnu/libmpfr.so /usr/lib/aarch64-linux-gnu/libmpc.so; }
 
           build_gcc() {
             local ARCH=$1 V=$2 T TC EXTRA="" GOLD="--enable-gold=default"
@@ -64,38 +63,54 @@ jobs:
             esac
             local DEST=$NDK/toolchains/$TC/$HOST P=$W/install
             if [ ! -d $DEST ]; then echo "$TC no existe en r10e, se omite"; return 0; fi
-            static_libs
             aosp toolchain/gcc $W/src-gcc
             aosp toolchain/binutils $W/src-binutils
             echo $V > src-gcc/gcc-$V/gcc/BASE-VER
-            mkdir -p $P/sysroot/usr
-            cp -a $NDK/platforms/android-21/arch-$ARCH/usr/include $P/sysroot/usr/
-            export LDFLAGS="-static-libstdc++ -static-libgcc"
+            local d
+            for d in gmp-6.1.0 mpfr-3.1.4 mpc-1.0.3; do
+              get https://ftp.gnu.org/gnu/${d%-*}/$d.tar.bz2 j
+              ln -s $W/$d src-gcc/gcc-$V/${d%-*}
+            done
 
-            mkdir b-binutils; cd b-binutils
-            $W/src-binutils/binutils-2.25/configure --target=$T --prefix=$P --with-sysroot=$P/sysroot \
-              --disable-nls --disable-werror --enable-plugins $GOLD
-            make -j$(nproc) MAKEINFO=true
-            make install MAKEINFO=true
-
-            mkdir $W/b-gcc; cd $W/b-gcc
-            PATH=$P/bin:$PATH $W/src-gcc/gcc-$V/configure --target=$T --prefix=$P \
-              --with-sysroot=$P/sysroot --disable-bootstrap --disable-nls --disable-werror \
-              --enable-languages=c,c++ --enable-threads --enable-plugins --enable-initfini-array \
-              --enable-gnu-indirect-function --without-isl --without-cloog $EXTRA
-            PATH=$P/bin:$PATH make -j$(nproc) MAKEINFO=true all-gcc all-lto-plugin
-            PATH=$P/bin:$PATH make MAKEINFO=true install-gcc install-lto-plugin
+            stage() {  # stage <host> <prefix>
+              local H=$1 PF=$2
+              mkdir -p $PF/sysroot/usr
+              cp -a $NDK/platforms/android-21/arch-$ARCH/usr/include $PF/sysroot/usr/
+              mkdir $W/b-binutils-$H; cd $W/b-binutils-$H
+              LDFLAGS="$STATIC" $W/src-binutils/binutils-2.25/configure --build=$B --host=$H --target=$T \
+                --prefix=$PF --with-sysroot=$PF/sysroot --disable-nls --disable-werror --enable-plugins $GOLD
+              make -j$(nproc) MAKEINFO=true
+              make install MAKEINFO=true
+              mkdir $W/b-gcc-$H; cd $W/b-gcc-$H
+              LDFLAGS="$STATIC" $W/src-gcc/gcc-$V/configure --build=$B --host=$H --target=$T \
+                --prefix=$PF --with-sysroot=$PF/sysroot --disable-bootstrap --disable-nls --disable-werror \
+                --enable-languages=c,c++ --enable-threads --enable-plugins --enable-initfini-array \
+                --enable-gnu-indirect-function --without-isl --without-cloog $EXTRA
+              make -j$(nproc) MAKEINFO=true all-gcc all-lto-plugin
+              make MAKEINFO=true install-gcc install-lto-plugin
+              cd $W
+            }
+            stage $B $W/stage1
+            export PATH=$W/stage1/bin:$PATH
+            stage $A $P
 
             # GDB (sin Python), solo para los toolchains 4.9
             if [ $V = 4.9 ]; then
+              get https://ftp.gnu.org/gnu/ncurses/ncurses-6.0.tar.gz z
+              mkdir b-ncurses; cd b-ncurses
+              CPPFLAGS=-P $W/ncurses-6.0/configure --build=$B --host=$A --prefix=$HL --with-build-cc=gcc \
+                --without-shared --without-cxx --without-cxx-binding --without-ada --without-progs --without-tests
+              make -j$(nproc); make install.libs install.includes
               cd $W; aosp toolchain/gdb $W/src-gdb
               local G=$(ls -d $W/src-gdb/gdb-* | sort -V | tail -1)
               mkdir b-gdb; cd b-gdb
-              LDFLAGS=-static $G/configure --target=$T --prefix=$W/gdb --disable-nls --disable-werror \
-                --without-python --disable-sim --disable-tui
+              CPPFLAGS="-I$HL/include -I$HL/include/ncurses" LDFLAGS="-static -L$HL/lib" \
+                $G/configure --build=$B --host=$A --target=$T --prefix=$W/gdb --disable-nls \
+                --disable-werror --without-python --disable-sim --disable-tui
               make -j$(nproc) MAKEINFO=true
               make install MAKEINFO=true
               cp $W/gdb/bin/$T-gdb $P/bin/
+              cd $W
             fi
 
             strip_dir $P/bin $P/libexec $P/$T/bin
@@ -109,13 +124,19 @@ jobs:
             local V=$1 FULL
             case $V in 3.5) FULL=3.5.2 ;; 3.6) FULL=3.6.2 ;; esac
             git clone --depth 1 -b llvmorg-$FULL https://github.com/llvm/llvm-project.git
-            mkdir b-llvm; cd b-llvm
-            cmake $W/llvm-project/llvm -DCMAKE_BUILD_TYPE=Release \
-              -DLLVM_EXTERNAL_CLANG_SOURCE_DIR=$W/llvm-project/clang \
-              -DLLVM_TARGETS_TO_BUILD="ARM;AArch64;Mips;X86" \
-              -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_ZLIB=OFF \
-              -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
-              -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+            local OPTS="-DCMAKE_BUILD_TYPE=Release
+              -DLLVM_EXTERNAL_CLANG_SOURCE_DIR=$W/llvm-project/clang
+              -DLLVM_TARGETS_TO_BUILD=ARM;AArch64;Mips;X86
+              -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_ZLIB=OFF
+              -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF"
+            mkdir b-native; cd b-native
+            cmake $W/llvm-project/llvm $OPTS
+            make -j$(nproc) llvm-tblgen clang-tblgen
+            mkdir $W/b-llvm; cd $W/b-llvm
+            cmake $W/llvm-project/llvm $OPTS -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+              -DCMAKE_CROSSCOMPILING=True -DCMAKE_C_COMPILER=$A-gcc -DCMAKE_CXX_COMPILER=$A-g++ \
+              -DLLVM_TABLEGEN=$W/b-native/bin/llvm-tblgen -DCLANG_TABLEGEN=$W/b-native/bin/clang-tblgen \
+              -DLLVM_DEFAULT_TARGET_TRIPLE=$A -DCMAKE_EXE_LINKER_FLAGS="$STATIC"
             make -j$(nproc)
 
             local OFF=$NDK/toolchains/llvm-$V/$HOST/bin X=$O/toolchains/llvm-$V/$HOST
@@ -137,21 +158,31 @@ jobs:
           }
 
           build_tools() {
-            local B=$O/$HOST/bin
-            mkdir -p $B
-            cp -L /usr/bin/make /usr/bin/yasm /usr/bin/cmp /bin/sed /bin/echo $B/
-            cp -L /usr/bin/mawk $B/awk
+            local BIN=$O/$HOST/bin t
+            mkdir -p $BIN
+            # make, awk, sed, cmp y echo: se usan los de tu sistema
+            for t in make awk sed cmp; do ln -s /usr/bin/$t $BIN/$t; done
+            ln -s /bin/echo $BIN/echo
+
+            get https://github.com/yasm/yasm/releases/download/v1.3.0/yasm-1.3.0.tar.gz z
+            cd yasm-1.3.0; LDFLAGS=-static ./configure --build=$B --host=$A
+            make -j$(nproc); cp yasm $BIN/; $A-strip $BIN/yasm; cd $W
+
             aosp platform/ndk $W/ndk-src
             local H=$W/ndk-src/sources/host-tools
-            g++ -O2 -s -static $H/ndk-depends/ndk-depends.cc -o $B/ndk-depends
+            $A-g++ -O2 -s -static $H/ndk-depends/ndk-depends.cc -o $BIN/ndk-depends
             mkdir obj; cd obj
-            for f in $H/ndk-stack/*.c; do gcc -O2 -I$H/ndk-stack -c $f; done
-            for f in $H/ndk-stack/elff/*.cc; do g++ -O2 -I$H/ndk-stack -c $f; done
-            g++ -s -static *.o -o $B/ndk-stack
+            for f in $H/ndk-stack/*.c; do $A-gcc -O2 -I$H/ndk-stack -c $f; done
+            for f in $H/ndk-stack/elff/*.cc; do $A-g++ -O2 -I$H/ndk-stack -c $f; done
+            $A-g++ -s -static *.o -o $BIN/ndk-stack
             cd $W
-            curl -fL --retry 3 -O https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
-            tar xzf Python-2.7.18.tgz; cd Python-2.7.18
-            ./configure --prefix=$O/$HOST
+
+            get https://zlib.net/fossils/zlib-1.2.11.tar.gz z
+            cd zlib-1.2.11; CHOST=$A ./configure --static --prefix=$HL; make -j$(nproc) install; cd $W
+            get https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz z
+            cd Python-2.7.18
+            CPPFLAGS=-I$HL/include LDFLAGS=-L$HL/lib ac_cv_file__dev_ptmx=no ac_cv_file__dev_ptc=no \
+              ./configure --build=$B --host=$A --prefix=$O/$HOST --disable-ipv6
             make -j$(nproc)
             make install
           }
@@ -195,12 +226,12 @@ jobs:
             assemble) NAME=assemble;  assemble; exit 0 ;;
           esac
           tar -C $O -cf $OUT/$NAME.tar .
-          FIN_NDK
-          cat > ci/test.sh <<'FIN_TEST'
+          FIN_0
+          cat > ci/compile.sh <<'FIN_1'
           #!/bin/bash
-          # Uso: test.sh <carpeta del NDK>. Compila con cada compilador y EJECUTA el resultado.
+          # Uso (contenedor arm64): compile.sh <NDK> <salida>
           set -uo pipefail
-          NDK=$1; W=$(mktemp -d); mkdir -p $W/jni; fails=0
+          NDK=$1; W=$2; mkdir -p $W/jni; fails=0
 
           cat > $W/jni/hello.cpp <<'C'
           #include <cstdio>
@@ -234,35 +265,22 @@ jobs:
           M
           printf 'APP_PLATFORM := android-21\nAPP_STL := gnustl_static\nAPP_PIE := false\n' > $W/jni/Application.mk
 
-          run() {  # run <abi> <binario>
-            case $1 in
-              armeabi*)  qemu-arm $2 ;;
-              arm64-v8a) $2 ;;                # nativo en el runner arm64
-              x86)       qemu-i386 $2 ;;
-              x86_64)    qemu-x86_64 $2 ;;
-              mips)      qemu-mipsel $2 ;;
-              mips64)    qemu-mips64el -cpu I6400 $2 ;;
-            esac
-          }
           check() {  # check <nombre> <comando...>
             local name=$1; shift
             if "$@" > $W/log 2>&1; then echo "OK     $name"
             else echo "FALLO  $name"; tail -30 $W/log; fails=$((fails+1)); fi
           }
-          one() {  # one <abi> <compilador>
+          one() {
             local d=$W/$1-$2
             $NDK/ndk-build -C $W -B APP_ABI=$1 NDK_TOOLCHAIN_VERSION=$2 NDK_OUT=$d/obj NDK_LIBS_OUT=$d/libs V=1 &&
-            test -f $d/libs/$1/libsuma.so &&
-            [ "$(run $1 $d/libs/$1/hello)" = "ndk-ok 5050" ]
+            test -f $d/libs/$1/libsuma.so && test -f $d/libs/$1/hello
           }
-
           for abi in armeabi armeabi-v7a arm64-v8a x86 x86_64 mips mips64; do
             for tc in 4.8 4.9 clang3.5 clang3.6; do
               case $abi/$tc in arm64-v8a/4.8|x86_64/4.8|mips64/4.8) continue ;; esac
-              check "$abi $tc" one $abi $tc
+              check "compilar $abi $tc" one $abi $tc
             done
           done
-
           H=$NDK/prebuilt/linux-x86_64/bin
           check "python" $H/python -c 'import zlib, subprocess'
           check "yasm" $H/yasm --version
@@ -272,9 +290,34 @@ jobs:
           done
           check "ndk-depends" $H/ndk-depends $W/arm64-v8a-4.9/libs/arm64-v8a/libsuma.so
           check "ndk-stack" bash -c "echo | $H/ndk-stack -sym $W/arm64-v8a-4.9/obj/local/arm64-v8a"
-          echo "Fallos: $fails"
+          echo "Fallos al compilar: $fails"
           exit $((fails > 0))
-          FIN_TEST
+          FIN_1
+          cat > ci/run.sh <<'FIN_2'
+          #!/bin/bash
+          # Uso (runner x86): run.sh <salida>
+          set -uo pipefail
+          W=$1; fails=0
+          run() {
+            case $1 in
+              armeabi*)  qemu-arm $2 ;;
+              arm64-v8a) qemu-aarch64 $2 ;;
+              x86)       qemu-i386 $2 ;;
+              x86_64)    qemu-x86_64 $2 ;;
+              mips)      qemu-mipsel $2 ;;
+              mips64)    qemu-mips64el -cpu I6400 $2 ;;
+            esac
+          }
+          for abi in armeabi armeabi-v7a arm64-v8a x86 x86_64 mips mips64; do
+            for tc in 4.8 4.9 clang3.5 clang3.6; do
+              case $abi/$tc in arm64-v8a/4.8|x86_64/4.8|mips64/4.8) continue ;; esac
+              if [ "$(run $abi $W/$abi-$tc/libs/$abi/hello)" = "ndk-ok 5050" ]; then echo "OK     ejecutar $abi $tc"
+              else echo "FALLO  ejecutar $abi $tc"; fails=$((fails+1)); fi
+            done
+          done
+          echo "Fallos al ejecutar: $fails"
+          exit $((fails > 0))
+          FIN_2
       - uses: actions/upload-artifact@v4
         with:
           name: scripts
@@ -282,7 +325,7 @@ jobs:
 
   build:
     needs: scripts
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
@@ -318,8 +361,8 @@ jobs:
 
   package:
     needs: build
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -332,13 +375,24 @@ jobs:
           merge-multiple: true
       - name: Ensamblar
         run: docker run --rm -v "$PWD:/work" ubuntu:16.04 bash /work/ci/ndk.sh assemble
-      - name: Probar compilando y ejecutando
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Probar el compilador arm64
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user file
-          tar -xf out/android-ndk-r10e-linux-arm64.tar.xz -C "$RUNNER_TEMP"
-          set -o pipefail
-          bash ci/test.sh "$RUNNER_TEMP/android-ndk-r10e" | sudo tee out/PRUEBAS.txt
+          mkdir -p t
+          sudo tar -xf out/android-ndk-r10e-linux-arm64.tar.xz -C t
+          docker run --rm --platform linux/arm64 -v "$PWD:/work" ubuntu:24.04 bash -c '
+            apt-get update && apt-get install -y make gawk file &&
+            bash /work/ci/compile.sh /work/t/android-ndk-r10e /work/t/res
+          ' 2>&1 | tee compilar.log
+          exit ${PIPESTATUS[0]}
+      - name: Ejecutar los programas compilados
+        if: always()
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          bash ci/run.sh t/res | tee ejecutar.log
+          exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -347,4 +401,5 @@ jobs:
             out/android-ndk-r10e-linux-arm64.tar.xz
             out/*.txt
             parts/SOURCES-*.txt
+            *.log
           compression-level: 0
