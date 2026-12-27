@@ -113,7 +113,7 @@ jobs:
             # Solo el compilador: las librerías de Android se toman del NDK original
             ( cd "build-gcc-$NAME" &&
               export PATH="$OUT/bin:$PATH" &&
-              "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}" &&
+              "$ROOT/src-gcc/gcc-$VER/configure" "${OPTS[@]}" "${COMMON[@]}" --without-ppl --without-cloog &&
               BUILD=(all-gcc) INST=(install-gcc) &&
               # GCC 4.4.3 no tiene plugin de LTO
               if grep -q '^all-lto-plugin:' Makefile; then
